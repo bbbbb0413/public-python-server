@@ -117,6 +117,7 @@ class ConversationSessionRepository:
                         is_cancelled=bool(t.get("isCancelled", False)),
                         refined_queries=t.get("refinedQueries"),
                         is_budget_exhausted=bool(t.get("isBudgetExhausted", False)),
+                        rewritten_query=t.get("rewrittenQuery"),
                     )
                     for t in record["turns"]
                 ],
@@ -149,6 +150,8 @@ class ConversationSessionRepository:
                 turn_dict["refinedQueries"] = t.refined_queries
             if t.is_budget_exhausted:
                 turn_dict["isBudgetExhausted"] = True
+            if t.rewritten_query is not None:
+                turn_dict["rewrittenQuery"] = t.rewritten_query
             turns_data.append(turn_dict)
 
         return {

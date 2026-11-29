@@ -89,6 +89,9 @@ class AskUseCase:
                 command.question, conversation_history
             )
 
+        if search_question != command.question:
+            yield f"__REWRITTEN_QUERY:{search_question}"
+
         hybrid_result = await self._hybrid_search.execute(
             HybridSearchCommand(search_question, command.top_k, command.use_hyde)
         )

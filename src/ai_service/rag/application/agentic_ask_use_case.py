@@ -92,7 +92,9 @@ class AgenticAskUseCase:
         last_missing: list[str] = []
         accumulated_sources: dict[tuple[str, int], dict[str, Any]] = {}
         refined_queries: list[str] = []
-        next_query_display: str | None = None
+        next_query_display: str | None = (
+            search_question if search_question != command.question else None
+        )
 
         while True:
             await self._emit_progress(
