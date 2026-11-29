@@ -39,6 +39,7 @@ class TurnValue:
     is_cancelled: bool = False
     refined_queries: list[str] | None = None
     is_budget_exhausted: bool = False
+    rewritten_query: str | None = None
 
 
 class ConversationTurn:
@@ -60,6 +61,7 @@ class ConversationTurn:
         is_cancelled: bool = False,
         refined_queries: list[str] | None = None,
         is_budget_exhausted: bool = False,
+        rewritten_query: str | None = None,
     ) -> "ConversationTurn":
         return cls(
             TurnValue(
@@ -73,6 +75,7 @@ class ConversationTurn:
                 is_cancelled=is_cancelled,
                 refined_queries=refined_queries,
                 is_budget_exhausted=is_budget_exhausted,
+                rewritten_query=rewritten_query,
             )
         )
 
@@ -120,6 +123,10 @@ class ConversationTurn:
     def is_budget_exhausted(self) -> bool:
         return self._value.is_budget_exhausted
 
+    @property
+    def rewritten_query(self) -> str | None:
+        return self._value.rewritten_query
+
 
 @dataclass(frozen=True)
 class TurnRecord:
@@ -133,6 +140,7 @@ class TurnRecord:
     is_cancelled: bool = False
     refined_queries: list[str] | None = None
     is_budget_exhausted: bool = False
+    rewritten_query: str | None = None
 
 
 @dataclass(frozen=True)
@@ -186,6 +194,7 @@ class ConversationSession:
                     is_cancelled=t.is_cancelled,
                     refined_queries=t.refined_queries,
                     is_budget_exhausted=t.is_budget_exhausted,
+                    rewritten_query=t.rewritten_query,
                 )
             )
             for t in props.turns
@@ -211,6 +220,7 @@ class ConversationSession:
         is_cancelled: bool = False,
         refined_queries: list[str] | None = None,
         is_budget_exhausted: bool = False,
+        rewritten_query: str | None = None,
     ) -> "ConversationSession":
         new_turns = [
             *self._turns,
@@ -224,6 +234,7 @@ class ConversationSession:
                 is_cancelled=is_cancelled,
                 refined_queries=refined_queries,
                 is_budget_exhausted=is_budget_exhausted,
+                rewritten_query=rewritten_query,
             ),
         ]
         return ConversationSession(
@@ -412,6 +423,7 @@ class SessionTurnOut(BaseModel):
     is_cancelled: bool = Field(default=False, alias="isCancelled")
     refined_queries: list[str] | None = Field(default=None, alias="refinedQueries")
     is_budget_exhausted: bool = Field(default=False, alias="isBudgetExhausted")
+    rewritten_query: str | None = Field(default=None, alias="rewrittenQuery")
 
     @classmethod
     def from_domain(cls, turn: ConversationTurn) -> "SessionTurnOut":
@@ -426,6 +438,7 @@ class SessionTurnOut(BaseModel):
             isCancelled=turn.is_cancelled,
             refinedQueries=turn.refined_queries,
             isBudgetExhausted=turn.is_budget_exhausted,
+            rewrittenQuery=turn.rewritten_query,
         )
 
 

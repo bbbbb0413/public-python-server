@@ -1,0 +1,169 @@
+from unittest.mock import AsyncMock, MagicMock
+
+import pytest
+
+from ai_service.core.config import Settings
+from ai_service.knowledge.schemas import SimilaritySearchResult, VectorDocumentMetadata
+from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
+from ai_service.prompt.schemas import PromptTemplate
+from ai_service.prompt.service import PromptService
+from ai_service.rag.application.ask_command import AskCommand
+from ai_service.rag.application.ask_use_case import AskUseCase
+from ai_service.rag.application.conversational_query_rewriter_service import (
+    ConversationalQueryRewriter,
+)
+from ai_service.rag.application.filter.rag_content_validator import RagContentValidator
+from ai_service.rag.application.filter.secret_pii_scanner import SecretPiiScanner
+from ai_service.rag.application.hybrid_search_use_case import (
+    HybridSearchResult,
+    HybridSearchUseCase,
+)
+from ai_service.rag.repository import ConversationSessionRepository
+
+
+@pytest.fixture
+def mock_hybrid_search() -> AsyncMock:
+    mock = AsyncMock(spec=HybridSearchUseCase)
+    chunk = SimilaritySearchResult(
+        text="문서 내용입니다.",
+        score=0.9,
+        metadata=VectorDocumentMetadata(
+            file_name="test.txt",
+            chunk_index=0,
+            document_id="doc-1",
+        ),
+    )
+    mock.execute.return_value = HybridSearchResult(chunks=[chunk], query_embedding=[0.1, 0.2])
+    return mock
+
+
+@pytest.fixture
+def mock_llm_gateway() -> MagicMock:
+    mock = MagicMock(spec=LlmGatewayService)
+
+    async def fake_stream(_command):
+        yield "답변입니다."
+
+    mock.stream.side_effect = fake_stream
+    return mock
+
+
+@pytest.fixture
+def mock_get_active_prompt() -> AsyncMock:
+    mock = AsyncMock(spec=PromptService)
+    mock.execute.return_value = PromptTemplate.create(
+        "rag-qa-system", "Context: {{context}}", ["context"]
+    )
+    return mock
+
+
+@pytest.fixture
+def mock_llm_cache() -> AsyncMock:
+    mock = AsyncMock()
+    mock.get.return_value = None
+    mock.store.return_value = None
+    return mock
+
+
+@pytest.fixture
+def mock_semantic_cache() -> AsyncMock:
+    mock = AsyncMock()
+    mock.find_similar.return_value = None
+    mock.store.return_value = None
+    return mock
+
+
+@pytest.fixture
+def mock_session_repo() -> AsyncMock:
+    mock = AsyncMock(spec=ConversationSessionRepository)
+    mock.find_by_id.return_value = None
+    return mock
+
+
+@pytest.fixture
+def mock_query_rewriter() -> AsyncMock:
+    mock = AsyncMock(spec=ConversationalQueryRewriter)
+    mock.is_follow_up.return_value = False
+    return mock
+
+
+@pytest.fixture
+def settings() -> Settings:
+    return Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=False,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_emits_rewritten_query_prefix_when_rewritten(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.return_value = "산업안전보건법 적용 대상"
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    command = AskCommand(
+        question="그 법률의 적용 대상은 누구인가요?",
+        conversation_history=[{"role": "user", "content": "산업안전보건법에 대해 알려줘"}],
+    )
+    chunks = [chunk async for chunk in use_case.execute(command)]
+
+    assert "__REWRITTEN_QUERY:산업안전보건법 적용 대상" in chunks
+    # 스트림 초기에 방출되는지 확인 (소스를 알리기 전 혹은 최상단)
+    idx_rewritten = chunks.index("__REWRITTEN_QUERY:산업안전보건법 적용 대상")
+    idx_sources = next(i for i, c in enumerate(chunks) if c.startswith("__SOURCES:"))
+    assert idx_rewritten < idx_sources
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_does_not_emit_rewritten_query_when_same_question(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_query_rewriter.is_follow_up.return_value = False
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    command = AskCommand(question="독립적인 질문")
+    chunks = [chunk async for chunk in use_case.execute(command)]
+
+    assert not any(c.startswith("__REWRITTEN_QUERY:") for c in chunks)

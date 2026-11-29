@@ -21,6 +21,7 @@ CONSUMER_GROUP_ID = "ai-service-rag"
 
 _SOURCES_PREFIX = "__SOURCES:"
 _CONFIDENCE_PREFIX = "__CONFIDENCE:"
+_REWRITTEN_QUERY_PREFIX = "__REWRITTEN_QUERY:"
 _DEFAULT_ASK_TOP_K = 15
 _DEFAULT_AGENTIC_TOP_K = 5
 
@@ -118,6 +119,7 @@ class AskRequestedConsumer:
         last_iteration: int | None = None
         last_refined_queries: list[str] | None = None
         is_budget_exhausted: bool = False
+        last_rewritten_query: str | None = None
 
         if complexity == "complex":
             last_refined_queries = []
@@ -125,6 +127,7 @@ class AskRequestedConsumer:
             async def on_progress(data: dict[str, Any]) -> None:
                 nonlocal last_confidence, last_missing, last_iteration
                 nonlocal last_refined_queries, is_budget_exhausted
+                nonlocal last_rewritten_query
                 if "confidence" in data:
                     last_confidence = data["confidence"]
                 if "missing" in data:
@@ -133,14 +136,23 @@ class AskRequestedConsumer:
                     last_iteration = data["iteration"]
                 if "isBudgetExhausted" in data:
                     is_budget_exhausted = bool(data["isBudgetExhausted"])
+                if "rewrittenQuery" in data and data["rewrittenQuery"]:
+                    last_rewritten_query = data["rewrittenQuery"]
+                elif (
+                    data.get("iteration") == 1
+                    and data.get("phase") == "searching"
+                    and data.get("nextQuery")
+                ):
+                    last_rewritten_query = data["nextQuery"]
                 if "refinedQueries" in data and isinstance(data["refinedQueries"], list):
                     last_refined_queries = list(data["refinedQueries"])
                 elif "nextQuery" in data and data["nextQuery"]:
-                    nq = data["nextQuery"]
-                    if last_refined_queries is None:
-                        last_refined_queries = []
-                    if nq not in last_refined_queries:
-                        last_refined_queries.append(nq)
+                    if not (data.get("iteration") == 1 and data.get("phase") == "searching"):
+                        nq = data["nextQuery"]
+                        if last_refined_queries is None:
+                            last_refined_queries = []
+                        if nq not in last_refined_queries:
+                            last_refined_queries.append(nq)
                 await self._publisher.publish_progress(message.job_id, data)
 
             stream = composition.agentic_ask_use_case.execute(
@@ -187,7 +199,9 @@ class AskRequestedConsumer:
                 was_cancelled = True
                 break
 
-            if chunk.startswith(_SOURCES_PREFIX):
+            if chunk.startswith(_REWRITTEN_QUERY_PREFIX):
+                last_rewritten_query = chunk[len(_REWRITTEN_QUERY_PREFIX) :]
+            elif chunk.startswith(_SOURCES_PREFIX):
                 sources = json.loads(chunk[len(_SOURCES_PREFIX) :])
                 await self._publisher.publish_sources(message.job_id, sources)
                 if not generating_announced:
@@ -225,6 +239,7 @@ class AskRequestedConsumer:
                 is_cancelled=was_cancelled,
                 refined_queries=last_refined_queries,
                 is_budget_exhausted=is_budget_exhausted,
+                rewritten_query=last_rewritten_query,
             )
             await composition.session_repo.update(updated)
 
@@ -246,6 +261,11 @@ class AskRequestedConsumer:
                 "missing": [],
                 "isBudgetExhausted": True,
             }
+
+        if last_rewritten_query is not None:
+            if done_data is None:
+                done_data = {}
+            done_data["rewrittenQuery"] = last_rewritten_query
 
         await self._publisher.publish_done(message.job_id, done_data)
 
