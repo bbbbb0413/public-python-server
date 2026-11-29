@@ -1022,6 +1022,83 @@ async def test_get_session_returns_turns_with_is_budget_exhausted() -> None:
     assert body["turns"][1]["confidence"] == 0.0
 
 
+async def test_get_session_returns_turns_with_rewritten_query() -> None:
+    now = datetime.now(UTC)
+    props = RestoreProps(
+        session_id="session-rewritten-123",
+        user_id="user-1",
+        title="재작성 검색어 세션",
+        turns=[
+            TurnRecord(role="user", content="그 법률의 적용 대상은 누구인가요?", created_at=now),
+            TurnRecord(
+                role="assistant",
+                content="산업안전보건법 적용 대상에 대한 답변입니다.",
+                created_at=now,
+                confidence=0.88,
+                missing=[],
+                rewritten_query="산업안전보건법 적용 대상",
+            ),
+        ],
+        created_at=now,
+        updated_at=now,
+    )
+    session = ConversationSession.restore(props)
+
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_id_for_user = AsyncMock(return_value=session)
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/rag/sessions/session-rewritten-123?userId=user-1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["sessionId"] == "session-rewritten-123"
+    assert len(body["turns"]) == 2
+    assert body["turns"][0]["rewrittenQuery"] is None
+    assert body["turns"][1]["rewrittenQuery"] == "산업안전보건법 적용 대상"
+
+
+async def test_get_session_returns_null_rewritten_query_for_legacy_or_unrewritten_turn() -> None:
+    now = datetime.now(UTC)
+    props = RestoreProps(
+        session_id="session-legacy-123",
+        user_id="user-1",
+        title="레거시 세션",
+        turns=[
+            TurnRecord(role="user", content="일반 단발성 질문", created_at=now),
+            TurnRecord(
+                role="assistant",
+                content="일반 답변입니다.",
+                created_at=now,
+                confidence=0.9,
+                missing=[],
+                rewritten_query=None,
+            ),
+        ],
+        created_at=now,
+        updated_at=now,
+    )
+    session = ConversationSession.restore(props)
+
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_id_for_user = AsyncMock(return_value=session)
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/rag/sessions/session-legacy-123?userId=user-1")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["sessionId"] == "session-legacy-123"
+    assert len(body["turns"]) == 2
+    assert body["turns"][0]["rewrittenQuery"] is None
+    assert body["turns"][1]["rewrittenQuery"] is None
+
+
+
 
 
 
