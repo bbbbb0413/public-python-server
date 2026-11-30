@@ -1155,17 +1155,35 @@ async def test_rename_session_not_found() -> None:
 
 
 async def test_rename_session_validation_error() -> None:
+    session = ConversationSession.create("user-1", "원래 제목")
     repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_id_for_user = AsyncMock(return_value=session)
     app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
 
     transport = ASGITransport(app=app)
     async with AsyncClient(transport=transport, base_url="http://test") as client:
-        # 빈 문자열
-        response = await client.patch(
+        # 1. 빈 문자열 (422)
+        response_empty = await client.patch(
             "/rag/sessions/sess-1/title?userId=user-1",
             json={"title": ""},
         )
-    assert response.status_code == 422
+        assert response_empty.status_code == 422
+
+        # 2. 100자 초과 (422)
+        response_overflow = await client.patch(
+            "/rag/sessions/sess-1/title?userId=user-1",
+            json={"title": "가" * 101},
+        )
+        assert response_overflow.status_code == 422
+
+        # 3. 공백만 있는 문자열 (400)
+        response_whitespace = await client.patch(
+            "/rag/sessions/sess-1/title?userId=user-1",
+            json={"title": "    "},
+        )
+        assert response_whitespace.status_code == 400
+        assert response_whitespace.json()["detail"] == "세션 제목은 비어 있을 수 없습니다."
+
 
 
 

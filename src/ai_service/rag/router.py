@@ -75,6 +75,8 @@ async def rename_session(
         updated = await service.rename_session(session_id, user_id, body.title)
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
     return SessionOut.from_domain(updated)
 
 
