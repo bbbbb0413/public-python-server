@@ -68,6 +68,19 @@ class SessionService:
         await self._repo.update(updated)
         return updated
 
+    async def rename_session(
+        self, session_id: str, user_id: str, title: str
+    ) -> ConversationSession:
+        session = await self._repo.find_by_id_for_user(session_id, user_id)
+        if session is None:
+            raise SessionNotFoundError(session_id)
+        cleaned_title = title.strip()
+        if not cleaned_title:
+            raise ValueError("세션 제목은 비어 있을 수 없습니다.")
+        updated = session.with_title(cleaned_title)
+        await self._repo.update(updated)
+        return updated
+
 
 class BookmarkService:
     def __init__(

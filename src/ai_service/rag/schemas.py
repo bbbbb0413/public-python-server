@@ -258,6 +258,17 @@ class ConversationSession:
             bookmarked,
         )
 
+    def with_title(self, title: str) -> "ConversationSession":
+        return ConversationSession(
+            self._session_id,
+            self._user_id,
+            title,
+            list(self._turns),
+            self._created_at,
+            datetime.now(UTC),
+            self._is_bookmarked,
+        )
+
     def get_history(self) -> list[dict[str, str]]:
         return [{"role": t.role, "content": t.content} for t in self._turns]
 
@@ -485,6 +496,12 @@ class SessionOut(BaseModel):
         return None
 
 
+class RenameSessionIn(BaseModel):
+    model_config = ConfigDict(populate_by_name=True)
+
+    title: str = Field(min_length=1, max_length=100, description="수정할 세션 제목")
+
+
 class ToggleBookmarkIn(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
@@ -591,6 +608,7 @@ __all__ = [
     "IterationBudget",
     "IterationBudgetProps",
     "MAX_TITLE_LENGTH",
+    "RenameSessionIn",
     "RestoreProps",
     "SessionBookmarkOut",
     "SessionDetailOut",

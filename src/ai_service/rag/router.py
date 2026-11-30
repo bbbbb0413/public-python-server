@@ -7,6 +7,7 @@ from ai_service.rag.dependencies import (
 from ai_service.rag.schemas import (
     BookmarkItemOut,
     CreateBookmarkIn,
+    RenameSessionIn,
     SessionBookmarkOut,
     SessionDetailOut,
     SessionOut,
@@ -56,6 +57,27 @@ async def get_session(
     except SessionNotFoundError as exc:
         raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from exc
     return SessionDetailOut.from_domain(session)
+
+
+@sessions_router.patch(
+    "/{session_id}/title",
+    response_model=SessionOut,
+    response_model_by_alias=True,
+)
+async def rename_session(
+    session_id: str,
+    body: RenameSessionIn,
+    service: SessionServiceDep,
+    user_id: str = Query(alias="userId"),
+) -> SessionOut:
+    """대화 세션 제목 수정. 소유자만 변경할 수 있다."""
+    try:
+        updated = await service.rename_session(session_id, user_id, body.title)
+    except SessionNotFoundError as exc:
+        raise HTTPException(status_code=404, detail=NOT_FOUND_DETAIL) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return SessionOut.from_domain(updated)
 
 
 @sessions_router.patch(
