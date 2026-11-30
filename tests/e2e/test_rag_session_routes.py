@@ -1098,6 +1098,77 @@ async def test_get_session_returns_null_rewritten_query_for_legacy_or_unrewritte
     assert body["turns"][1]["rewrittenQuery"] is None
 
 
+async def test_rename_session_success() -> None:
+    now = datetime.now(UTC)
+    props = RestoreProps(
+        session_id="sess-rename-1",
+        user_id="user-1",
+        title="원래 제목",
+        turns=[
+            TurnRecord(role="user", content="질문", created_at=now),
+            TurnRecord(role="assistant", content="답변", created_at=now),
+        ],
+        created_at=now,
+        updated_at=now,
+    )
+    session = ConversationSession.restore(props)
+
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_id_for_user = AsyncMock(return_value=session)
+    repo_mock.update = AsyncMock(side_effect=lambda s: s)
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.patch(
+            "/rag/sessions/sess-rename-1/title?userId=user-1",
+            json={"title": "2026 복리후생 규정"},
+        )
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["sessionId"] == "sess-rename-1"
+    assert body["title"] == "2026 복리후생 규정"
+    assert "updatedAt" in body
+    assert body["isBookmarked"] is False
+    repo_mock.find_by_id_for_user.assert_awaited_once_with("sess-rename-1", "user-1")
+    repo_mock.update.assert_awaited_once()
+
+
+async def test_rename_session_not_found() -> None:
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_id_for_user = AsyncMock(return_value=None)
+    repo_mock.update = AsyncMock()
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.patch(
+            "/rag/sessions/other-session/title?userId=user-1",
+            json={"title": "새 제목"},
+        )
+
+    assert response.status_code == 404
+    body = response.json()
+    assert body["detail"] == "대화 세션을 찾을 수 없습니다."
+    repo_mock.update.assert_not_awaited()
+
+
+async def test_rename_session_validation_error() -> None:
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        # 빈 문자열
+        response = await client.patch(
+            "/rag/sessions/sess-1/title?userId=user-1",
+            json={"title": ""},
+        )
+    assert response.status_code == 422
+
+
+
 
 
 

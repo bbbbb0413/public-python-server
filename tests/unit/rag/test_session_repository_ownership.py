@@ -157,7 +157,7 @@ async def test_세션서비스_목록조회가_리포지토리에_키워드를_�
     repo.find_by_user_id.assert_awaited_once_with("user-1", 1, 10, "매출")
 
 
-async def test_업데이트가_turns와_updatedAt과_isBookmarked를_함께_갱신한다() -> None:
+async def test_업데이트가_title과_turns와_updatedAt과_isBookmarked를_함께_갱신한다() -> None:
     repo, collection = _make_repo()
     collection.update_one = AsyncMock()
     session = ConversationSession.create("user-1", "질문").with_bookmark(True)
@@ -168,6 +168,7 @@ async def test_업데이트가_turns와_updatedAt과_isBookmarked를_함께_갱�
         {"sessionId": session.get_session_id()},
         {
             "$set": {
+                "title": session.title,
                 "turns": [],
                 "updatedAt": session.updated_at,
                 "isBookmarked": True,

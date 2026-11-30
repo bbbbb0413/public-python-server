@@ -74,6 +74,7 @@ class ConversationSessionRepository:
             {"sessionId": session.get_session_id()},
             {
                 "$set": {
+                    "title": record["title"],
                     "turns": record["turns"],
                     "updatedAt": record["updatedAt"],
                     "isBookmarked": record["isBookmarked"],
