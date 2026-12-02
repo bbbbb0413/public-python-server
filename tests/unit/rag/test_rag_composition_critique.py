@@ -76,10 +76,16 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
         sentinel_critique_generator = MagicMock(spec=CritiqueGeneratorService)
         mocks["CritiqueGeneratorService"].return_value = sentinel_critique_generator
 
-        await build_rag_composition(settings, mongo_db_mock, redis_mock, redis_cb_mock)
+        sentinel_llm_cache = MagicMock()
+        mocks["RedisLlmCacheAdapter"].return_value = sentinel_llm_cache
+
+        composition = await build_rag_composition(
+            settings, mongo_db_mock, redis_mock, redis_cb_mock
+        )
 
         # AskUseCase 인스턴스화 시 critique_generator가 주입되었는지 검증
         mock_ask_use_case_cls = mocks["AskUseCase"]
         mock_ask_use_case_cls.assert_called_once()
         _, kwargs = mock_ask_use_case_cls.call_args
         assert kwargs.get("critique_generator") is sentinel_critique_generator
+        assert composition.llm_cache is sentinel_llm_cache

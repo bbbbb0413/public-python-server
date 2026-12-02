@@ -731,3 +731,423 @@ async def test_ask_use_case_llm_cache_hit_skips_duplicate_confidence_when_no_chu
     assert results[0].startswith("__CONFIDENCE:")
     assert results[1] == "문서 없이 캐시된 답변"
     mock_critique_generator.generate.assert_not_called()
+
+
+def _make_chunk(
+    document_id: str = "doc-1",
+    chunk_index: int = 0,
+    text: str = "환불 정책 본문",
+    parent_text: str | None = None,
+) -> SimilaritySearchResult:
+    return SimilaritySearchResult(
+        text=text,
+        score=0.9,
+        metadata=VectorDocumentMetadata(
+            document_id=document_id,
+            file_name="policy.pdf",
+            chunk_index=chunk_index,
+            parent_text=parent_text,
+        ),
+    )
+
+
+def test_build_cache_key_backward_compatible_and_deterministic() -> None:
+    chunk_a = _make_chunk(document_id="doc-1", chunk_index=0, text="본문 A")
+    chunk_b = _make_chunk(document_id="doc-2", chunk_index=1, text="본문 B")
+
+    key_two_args = AskUseCase._build_cache_key("환불 정책 알려줘", [chunk_a, chunk_b])
+    key_reversed = AskUseCase._build_cache_key("환불 정책 알려줘", [chunk_b, chunk_a])
+
+    assert key_two_args.startswith("llm:cache:")
+    assert key_two_args == key_reversed
+
+
+def test_build_cache_key_isolates_tenant_user_prompt_rewrite_history_and_chunk_content() -> None:
+    base_chunk = _make_chunk(document_id="doc-1", chunk_index=0, text="환불 기한은 7일입니다.")
+    base_key = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [base_chunk],
+        tenant="default",
+        user_id="user-a",
+        search_question="환불 정책 알려줘",
+        conversation_history=[{"role": "user", "content": "이전 질문"}],
+        prompt_fingerprint="fp-v1",
+    )
+
+    # 동일 조건 -> 동일 키
+    same_key = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [base_chunk],
+        tenant="default",
+        user_id="user-a",
+        search_question="환불 정책 알려줘",
+        conversation_history=[{"role": "user", "content": "이전 질문"}],
+        prompt_fingerprint="fp-v1",
+    )
+    assert same_key == base_key
+
+    # 테넌트 변경
+    diff_tenant = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [base_chunk],
+        tenant="tenant-b",
+        user_id="user-a",
+        search_question="환불 정책 알려줘",
+        conversation_history=[{"role": "user", "content": "이전 질문"}],
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_tenant != base_key
+
+    # 사용자 변경
+    diff_user = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [base_chunk],
+        tenant="default",
+        user_id="user-b",
+        search_question="환불 정책 알려줘",
+        conversation_history=[{"role": "user", "content": "이전 질문"}],
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_user != base_key
+
+    # 프롬프트 지문 변경
+    diff_prompt = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [base_chunk],
+        tenant="default",
+        user_id="user-a",
+        search_question="환불 정책 알려줘",
+        conversation_history=[{"role": "user", "content": "이전 질문"}],
+        prompt_fingerprint="fp-v2",
+    )
+    assert diff_prompt != base_key
+
+    # 재작성 검색어 변경
+    diff_rewrite = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [base_chunk],
+        tenant="default",
+        user_id="user-a",
+        search_question="유료 상품 환불 기한",
+        conversation_history=[{"role": "user", "content": "이전 질문"}],
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_rewrite != base_key
+
+    # 대화 이력 변경
+    diff_history = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [base_chunk],
+        tenant="default",
+        user_id="user-a",
+        search_question="환불 정책 알려줘",
+        conversation_history=[{"role": "user", "content": "다른 대화 맥락"}],
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_history != base_key
+
+    # 동일 document_id, 동일 chunk_index에서 청크 본문 변경
+    updated_text_chunk = _make_chunk(
+        document_id="doc-1", chunk_index=0, text="환불 기한은 14일입니다."
+    )
+    diff_chunk_text = AskUseCase._build_cache_key(
+        "환불 정책 알려줘",
+        [updated_text_chunk],
+        tenant="default",
+        user_id="user-a",
+        search_question="환불 정책 알려줘",
+        conversation_history=[{"role": "user", "content": "이전 질문"}],
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_chunk_text != base_key
+
+    # parent_text 변경
+    parent_chunk_v1 = _make_chunk(
+        document_id="doc-1", chunk_index=0, text="짧은 청크", parent_text="부모 본문 v1"
+    )
+    parent_chunk_v2 = _make_chunk(
+        document_id="doc-1", chunk_index=0, text="짧은 청크", parent_text="부모 본문 v2"
+    )
+    key_parent_v1 = AskUseCase._build_cache_key("질문", [parent_chunk_v1])
+    key_parent_v2 = AskUseCase._build_cache_key("질문", [parent_chunk_v2])
+    assert key_parent_v1 != key_parent_v2
+
+
+def _make_in_memory_llm_cache() -> tuple[AsyncMock, dict[str, str]]:
+    store: dict[str, str] = {}
+    mock = AsyncMock()
+    mock.get.side_effect = lambda key: store.get(key)
+
+    async def _set(key: str, value: str, _ttl: int) -> None:
+        store[key] = value
+
+    mock.set_with_ttl.side_effect = _set
+    return mock, store
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_isolates_cache_between_users_and_prompts_and_reuses_prompt(
+    mock_hybrid_search: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk()]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    prompt_user_a_v1 = PromptTemplate.create(
+        "rag-qa-system",
+        "Answer in English (3 lines). {{context}} {{currentDate}}",
+        ["context", "currentDate"],
+        version=1,
+        user_id="user-a",
+    )
+    prompt_user_a_v2 = PromptTemplate.create(
+        "rag-qa-system",
+        "한국어로 핵심만 요약해줘. {{context}} {{currentDate}}",
+        ["context", "currentDate"],
+        version=2,
+        user_id="user-a",
+    )
+    prompt_global = PromptTemplate.create(
+        "rag-qa-system",
+        "기본 전역 프롬프트 {{context}} {{currentDate}}",
+        ["context", "currentDate"],
+        version=1,
+        user_id=None,
+    )
+
+    active_prompts: dict[str | None, PromptTemplate] = {
+        "user-a": prompt_user_a_v1,
+        "user-b": prompt_global,
+    }
+    mock_prompt_service = AsyncMock(spec=PromptService)
+    mock_prompt_service.execute.side_effect = lambda _name, uid=None: active_prompts[uid]
+
+    call_count = 0
+    mock_llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    def fake_stream(_command) -> AsyncIterator[str]:
+        nonlocal call_count
+        call_count += 1
+        current = call_count
+
+        async def _gen() -> AsyncIterator[str]:
+            yield f"응답-{current}"
+
+        return _gen()
+
+    mock_llm_gateway.stream.side_effect = fake_stream
+    llm_cache, cache_store = _make_in_memory_llm_cache()
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_prompt_service,
+        llm_cache=llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    # 1. 사용자 A 첫 질의 -> 캐시 미스, 프롬프트는 1회만 조회되어야 함
+    res_a1 = [
+        c async for c in use_case.execute(AskCommand(question="환불 정책 알려줘", user_id="user-a"))
+    ]
+    assert "응답-1" in res_a1
+    assert mock_prompt_service.execute.await_count == 1
+    assert call_count == 1
+
+    # 2. 사용자 A 동일 조건 재질의 -> 캐시 적중
+    res_a2 = [
+        c async for c in use_case.execute(AskCommand(question="환불 정책 알려줘", user_id="user-a"))
+    ]
+    assert "응답-1" in res_a2
+    assert call_count == 1
+    assert mock_prompt_service.execute.await_count == 2
+
+    # 3. 사용자 B 동일 질문 -> 캐시 미스 (사용자 A 캐시 오염 방지)
+    res_b = [
+        c async for c in use_case.execute(AskCommand(question="환불 정책 알려줘", user_id="user-b"))
+    ]
+    assert "응답-2" in res_b
+    assert "응답-1" not in res_b
+    assert call_count == 2
+
+    # 4. 사용자 A가 프롬프트 v2로 전환 -> 캐시 미스
+    active_prompts["user-a"] = prompt_user_a_v2
+    res_a_v2 = [
+        c async for c in use_case.execute(AskCommand(question="환불 정책 알려줘", user_id="user-a"))
+    ]
+    assert "응답-3" in res_a_v2
+    assert call_count == 3
+    assert len(cache_store) == 3
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_isolates_cache_for_different_conversation_context_and_rewrites(
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-policy", chunk_index=0, text="공통 문서")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    mock_query_rewriter = AsyncMock(spec=ConversationalQueryRewriter)
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.side_effect = ["환불 조건 상세", "배송비 면제 조건 상세"]
+
+    call_count = 0
+    mock_llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    def fake_stream(_command) -> AsyncIterator[str]:
+        nonlocal call_count
+        call_count += 1
+        current = call_count
+
+        async def _gen() -> AsyncIterator[str]:
+            yield f"맥락-응답-{current}"
+
+        return _gen()
+
+    mock_llm_gateway.stream.side_effect = fake_stream
+    llm_cache, _ = _make_in_memory_llm_cache()
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    res_1 = [
+        c
+        async for c in use_case.execute(
+            AskCommand(
+                question="그 조건은?",
+                user_id="user-a",
+                conversation_history=[{"role": "user", "content": "환불 정책 알려줘"}],
+            )
+        )
+    ]
+    res_2 = [
+        c
+        async for c in use_case.execute(
+            AskCommand(
+                question="그 조건은?",
+                user_id="user-a",
+                conversation_history=[{"role": "user", "content": "배송비 정책 알려줘"}],
+            )
+        )
+    ]
+
+    assert "맥락-응답-1" in res_1
+    assert "맥락-응답-2" in res_2
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_misses_cache_when_reindexed_chunk_content_changes(
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunk_v1 = _make_chunk(document_id="doc-1", chunk_index=0, text="구버전 정책: 7일 이내")
+    chunk_v2 = _make_chunk(document_id="doc-1", chunk_index=0, text="신버전 정책: 14일 이내")
+    mock_hybrid_search.execute.side_effect = [
+        HybridSearchResult(chunks=[chunk_v1], query_embedding=[0.1, 0.2]),
+        HybridSearchResult(chunks=[chunk_v2], query_embedding=[0.1, 0.2]),
+    ]
+
+    call_count = 0
+    mock_llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    def fake_stream(_command) -> AsyncIterator[str]:
+        nonlocal call_count
+        call_count += 1
+        current = call_count
+
+        async def _gen() -> AsyncIterator[str]:
+            yield f"버전-응답-{current}"
+
+        return _gen()
+
+    mock_llm_gateway.stream.side_effect = fake_stream
+    llm_cache, _ = _make_in_memory_llm_cache()
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    res_1 = [c async for c in use_case.execute(AskCommand(question="환불 기한", user_id="user-a"))]
+    res_2 = [c async for c in use_case.execute(AskCommand(question="환불 기한", user_id="user-a"))]
+
+    assert "버전-응답-1" in res_1
+    assert "버전-응답-2" in res_2
+    assert call_count == 2
+
+
+@pytest.mark.asyncio
+async def test_build_rag_messages_fetches_prompt_when_template_not_passed(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    messages = await use_case._build_rag_messages("질문", [_make_chunk()], "user-x", None)
+
+    assert len(messages) == 2
+    mock_get_active_prompt.execute.assert_awaited_once_with("rag-qa-system", "user-x")

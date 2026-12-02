@@ -6,8 +6,13 @@ from httpx import ASGITransport, AsyncClient
 
 from ai_service.core.config import Settings, get_settings
 from ai_service.knowledge.application.ingest_document_use_case import IngestDocumentUseCase
-from ai_service.knowledge.dependencies import get_document_repository, get_ingest_use_case
-from ai_service.knowledge.repository import DocumentRepository
+from ai_service.knowledge.dependencies import (
+    get_document_repository,
+    get_ingest_use_case,
+    get_llm_cache,
+    get_vector_store,
+)
+from ai_service.knowledge.repository import DocumentRepository, QdrantVectorAdapter
 from ai_service.knowledge.schemas import Document, IngestDocumentCommand
 from ai_service.main import app
 
@@ -327,3 +332,73 @@ async def test_list_and_get_legacy_failed_documents_without_error_message() -> N
         assert data["id"] == "doc-legacy-1"
         assert data["status"] == "failed"
         assert data["errorMessage"] is None
+
+
+@pytest.mark.asyncio
+async def test_delete_document_invalidates_llm_cache() -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    repo_mock.remove = AsyncMock()
+    vector_store_mock = MagicMock(spec=QdrantVectorAdapter)
+    vector_store_mock.delete_by_document_id = AsyncMock()
+    llm_cache_mock = AsyncMock()
+    llm_cache_mock.invalidate_all.return_value = 4
+
+    app.dependency_overrides[get_document_repository] = lambda: repo_mock
+    app.dependency_overrides[get_vector_store] = lambda: vector_store_mock
+    app.dependency_overrides[get_llm_cache] = lambda: llm_cache_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.delete("/knowledge/documents/doc-del-1")
+
+    assert response.status_code == 204
+    vector_store_mock.delete_by_document_id.assert_awaited_once_with("doc-del-1")
+    repo_mock.remove.assert_awaited_once_with("doc-del-1")
+    llm_cache_mock.invalidate_all.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_delete_document_isolates_llm_cache_invalidation_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    repo_mock.remove = AsyncMock()
+    vector_store_mock = MagicMock(spec=QdrantVectorAdapter)
+    vector_store_mock.delete_by_document_id = AsyncMock()
+    llm_cache_mock = AsyncMock()
+    llm_cache_mock.invalidate_all.side_effect = ConnectionError("Redis timeout")
+
+    app.dependency_overrides[get_document_repository] = lambda: repo_mock
+    app.dependency_overrides[get_vector_store] = lambda: vector_store_mock
+    app.dependency_overrides[get_llm_cache] = lambda: llm_cache_mock
+
+    transport = ASGITransport(app=app)
+    with caplog.at_level("WARNING"):
+        async with AsyncClient(transport=transport, base_url="http://test") as client:
+            response = await client.delete("/knowledge/documents/doc-del-err")
+
+    assert response.status_code == 204
+    vector_store_mock.delete_by_document_id.assert_awaited_once_with("doc-del-err")
+    repo_mock.remove.assert_awaited_once_with("doc-del-err")
+    llm_cache_mock.invalidate_all.assert_awaited_once()
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_delete_document_succeeds_when_llm_cache_is_none() -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    repo_mock.remove = AsyncMock()
+    vector_store_mock = MagicMock(spec=QdrantVectorAdapter)
+    vector_store_mock.delete_by_document_id = AsyncMock()
+
+    app.dependency_overrides[get_document_repository] = lambda: repo_mock
+    app.dependency_overrides[get_vector_store] = lambda: vector_store_mock
+    app.dependency_overrides[get_llm_cache] = lambda: None
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.delete("/knowledge/documents/doc-del-none")
+
+    assert response.status_code == 204
+    vector_store_mock.delete_by_document_id.assert_awaited_once_with("doc-del-none")
+    repo_mock.remove.assert_awaited_once_with("doc-del-none")

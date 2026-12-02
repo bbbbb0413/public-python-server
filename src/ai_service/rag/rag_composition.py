@@ -1,5 +1,6 @@
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 from qdrant_client import AsyncQdrantClient
@@ -73,6 +74,7 @@ class RagComposition:
     hyde_max_query_words: int
     guardrail_enabled: bool
     ragas_eval_service: RagasEvalService | None = None
+    llm_cache: RedisLlmCacheAdapter | Any | None = None
 
 
 async def build_rag_composition(
@@ -199,4 +201,5 @@ async def build_rag_composition(
         hyde_max_query_words=settings.hyde_max_query_words,
         guardrail_enabled=settings.guardrail_enabled,
         ragas_eval_service=ragas_eval_service,
+        llm_cache=llm_cache,
     )

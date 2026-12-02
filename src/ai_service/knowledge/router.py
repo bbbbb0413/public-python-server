@@ -1,12 +1,17 @@
+import logging
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 
 from ai_service.core.security import require_admin_api_key
 from ai_service.knowledge.dependencies import (
     DocumentRepositoryDep,
     IngestUseCaseDep,
+    LlmCacheDep,
     VectorStoreDep,
 )
 from ai_service.knowledge.schemas import ChunkOut, DocumentOut, IngestDocumentCommand
+
+logger = logging.getLogger(__name__)
 
 router = APIRouter(
     prefix="/knowledge/documents", tags=["knowledge"], dependencies=[Depends(require_admin_api_key)]
@@ -73,10 +78,22 @@ async def retry_document_ingest(
 
 @router.delete("/{document_id}", status_code=204)
 async def delete_document(
-    document_id: str, repo: DocumentRepositoryDep, vector_store: VectorStoreDep
+    document_id: str,
+    repo: DocumentRepositoryDep,
+    vector_store: VectorStoreDep,
+    llm_cache: LlmCacheDep,
 ) -> None:
     await vector_store.delete_by_document_id(document_id)
     await repo.remove(document_id)
+    if llm_cache is not None:
+        try:
+            await llm_cache.invalidate_all()
+        except Exception:
+            logger.warning(
+                "문서 삭제 후 LLM 캐시 무효화 실패 (무시하고 계속 진행): document_id=%s",
+                document_id,
+                exc_info=True,
+            )
 
 
 __all__ = ["router"]
