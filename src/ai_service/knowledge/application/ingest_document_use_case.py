@@ -69,6 +69,7 @@ class IngestDocumentUseCase:
         llm_provider: Any,
         rag_validator: RagContentValidator,
         contextual_embeddings_enabled: bool = False,
+        llm_cache: Any | None = None,
     ) -> None:
         self._document_repo = document_repo
         self._vector_store = vector_store
@@ -76,6 +77,7 @@ class IngestDocumentUseCase:
         self._llm_provider = llm_provider
         self._rag_validator = rag_validator
         self._contextual_embeddings_enabled = contextual_embeddings_enabled
+        self._llm_cache = llm_cache
 
         self._parent_splitter = RecursiveCharacterTextSplitter(
             chunk_size=PARENT_CHUNK_SIZE,
@@ -135,7 +137,7 @@ class IngestDocumentUseCase:
                 await self._vector_store.delete_points_by_ids(stale_ids)
 
             processed = document.mark_processed(len(vector_docs))
-            return await self._document_repo.update(processed)
+            updated = await self._document_repo.update(processed)
         except Exception as exc:
             logger.exception("문서 수집 실패: %s", command.file_name)
             error_message = str(exc).strip() or "문서 인제스트 처리 중 오류가 발생했습니다."
@@ -145,6 +147,21 @@ class IngestDocumentUseCase:
                 failed = document.mark_failed(error_message)
             await self._document_repo.update(failed)
             raise
+
+        await self._invalidate_llm_cache(document_id)
+        return updated
+
+    async def _invalidate_llm_cache(self, document_id: str) -> None:
+        if self._llm_cache is None:
+            return
+        try:
+            await self._llm_cache.invalidate_all()
+        except Exception:
+            logger.warning(
+                "문서 인제스트 후 LLM 캐시 무효화 실패 (무시하고 계속 진행): document_id=%s",
+                document_id,
+                exc_info=True,
+            )
 
     async def _build_vector_docs(
         self,

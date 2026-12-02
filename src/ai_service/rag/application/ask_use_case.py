@@ -9,6 +9,7 @@ from ai_service.core.config import Settings
 from ai_service.knowledge.schemas import SimilaritySearchResult
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
+from ai_service.prompt.schemas import PromptTemplate
 from ai_service.prompt.service import PromptService
 from ai_service.rag.application.ask_command import AskCommand
 from ai_service.rag.application.command.hybrid_search_command import HybridSearchCommand
@@ -24,6 +25,7 @@ from ai_service.rag.application.stream_filter import (
     filter_token_stream,
     is_filtered_line,
 )
+from ai_service.rag.infrastructure.cache.redis_llm_cache_adapter import LLM_CACHE_KEY_PREFIX
 from ai_service.rag.repository import ConversationSessionRepository
 from ai_service.rag.schemas import SimilarityThreshold
 
@@ -118,7 +120,17 @@ class AskUseCase:
             )
             yield f"__CONFIDENCE:{meta_str}"
 
-        cache_key = self._build_cache_key(command.question, chunks)
+        prompt_template = await self._get_active_prompt.execute(RAG_PROMPT_NAME, command.user_id)
+        prompt_fingerprint = self._build_prompt_fingerprint(prompt_template)
+        cache_key = self._build_cache_key(
+            command.question,
+            chunks,
+            tenant=tenant,
+            user_id=command.user_id,
+            search_question=search_question,
+            conversation_history=conversation_history,
+            prompt_fingerprint=prompt_fingerprint,
+        )
         cached = await self._llm_cache.get(cache_key)
         if cached:
             yield cached
@@ -139,7 +151,11 @@ class AskUseCase:
                 return
 
         messages = await self._build_rag_messages(
-            command.question, chunks, command.user_id, conversation_history
+            command.question,
+            chunks,
+            command.user_id,
+            conversation_history,
+            prompt_template=prompt_template,
         )
         collected: list[str] = []
         gateway_command = GatewayCallCommand(messages, RAG_PROMPT_NAME, tenant)
@@ -184,10 +200,51 @@ class AskUseCase:
         return f"__CONFIDENCE:{confidence_meta}"
 
     @staticmethod
-    def _build_cache_key(question: str, chunks: list[SimilaritySearchResult]) -> str:
-        ids = ",".join(sorted(c.metadata.document_id for c in chunks))
-        digest = hashlib.sha256(f"{question}|{ids}".encode()).hexdigest()
-        return f"llm:cache:{digest}"
+    def _build_prompt_fingerprint(prompt_template: PromptTemplate) -> str:
+        return json.dumps(
+            {
+                "user_id": prompt_template.user_id or "",
+                "version": prompt_template.version,
+                "content": prompt_template.content,
+            },
+            sort_keys=True,
+            ensure_ascii=False,
+        )
+
+    @staticmethod
+    def _build_cache_key(
+        question: str,
+        chunks: list[SimilaritySearchResult],
+        tenant: str = DEFAULT_TENANT,
+        user_id: str | None = None,
+        search_question: str | None = None,
+        conversation_history: list[dict[str, str]] | None = None,
+        prompt_fingerprint: str = "",
+    ) -> str:
+        normalized_chunks = sorted(
+            (
+                c.metadata.document_id,
+                c.metadata.chunk_index,
+                c.metadata.parent_text or c.text,
+            )
+            for c in chunks
+        )
+        normalized_history = [
+            {"role": turn.get("role", ""), "content": turn.get("content", "")}
+            for turn in (conversation_history or [])
+        ]
+        payload = {
+            "tenant": tenant,
+            "user_id": user_id or "",
+            "question": question,
+            "search_question": search_question if search_question is not None else question,
+            "conversation_history": normalized_history,
+            "prompt_fingerprint": prompt_fingerprint,
+            "chunks": normalized_chunks,
+        }
+        serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        return f"{LLM_CACHE_KEY_PREFIX}{digest}"
 
     @staticmethod
     async def _stream_filtered(source: AsyncIterator[str]) -> AsyncIterator[str]:
@@ -200,6 +257,7 @@ class AskUseCase:
         chunks: list[SimilaritySearchResult],
         user_id: str | None,
         history: list[dict[str, str]] | None,
+        prompt_template: PromptTemplate | None = None,
     ) -> list[LlmMessage]:
         safe_chunks = self._rag_validator.sanitize(chunks)
 
@@ -218,9 +276,13 @@ class AskUseCase:
 
         current_date = datetime.now(UTC).strftime("%Y. %m. %d.")
 
-        prompt_template = await self._get_active_prompt.execute(RAG_PROMPT_NAME, user_id)
+        resolved_prompt = (
+            prompt_template
+            if prompt_template is not None
+            else await self._get_active_prompt.execute(RAG_PROMPT_NAME, user_id)
+        )
         system_content = (
-            prompt_template.render({"context": context, "currentDate": current_date})
+            resolved_prompt.render({"context": context, "currentDate": current_date})
             + RAG_SECURITY_POLICY_CLAUSE
         )
 
