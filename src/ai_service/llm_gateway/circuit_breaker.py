@@ -85,7 +85,14 @@ class CircuitBreakerAdapter:
 
     async def can_call(self, model: str) -> bool:
         state = await self._load_state(model)
-        return state.can_call(_now_ms())
+        prev_status = state.get_status()
+        allowed = state.can_call(_now_ms())
+        if state.get_status() != prev_status:
+            try:
+                await self._save_state(state)
+            except Exception as e:  # noqa: BLE001 - Redis 저장 실패 시 기존 폴백 안전성 유지
+                logger.error("Circuit Breaker 상태 저장 실패(%s): %s", model, e)
+        return allowed
 
     async def record_success(self, model: str) -> None:
         state = await self._load_state(model)
@@ -99,6 +106,7 @@ class CircuitBreakerAdapter:
 
     async def get_state(self, model: str) -> CircuitBreakerSnapshot:
         state = await self._load_state(model)
+        state.can_call(_now_ms())
         return state.snapshot()
 
     async def _load_state(self, model: str) -> CircuitBreakerState:

@@ -39,17 +39,23 @@ class LlmGatewayService:
         prompt_tokens = sum(
             math.ceil(len(m.content) / APPROX_CHARS_PER_TOKEN) for m in command.messages
         )
-        completion_tokens = 0
-        attempted_models: set[str] = set()
+        attempted_models: list[str] = []
         output_tokens: list[str] = []
 
         async for chunk in self._fallback.stream_with_fallback(command.messages, chain):
             used_model = chunk.model
-            attempted_models.add(chunk.model)
+            models = chunk.attempted if chunk.attempted else (chunk.model,)
+            for model in models:
+                if model not in attempted_models:
+                    attempted_models.append(model)
             if chunk.token is not None:
-                completion_tokens += 1
                 output_tokens.append(chunk.token)
                 yield chunk.token
+
+        output_text = "".join(output_tokens)
+        completion_tokens = (
+            math.ceil(len(output_text) / APPROX_CHARS_PER_TOKEN) if output_text else 0
+        )
 
         await self._cost_tracking.track(
             TrackParams(
@@ -58,7 +64,7 @@ class LlmGatewayService:
                 tenant=command.tenant,
                 usage=TokenUsage.of(prompt_tokens, completion_tokens),
                 fallback_used=used_model != chain[0],
-                attempted_models=list(attempted_models),
+                attempted_models=attempted_models,
             )
         )
 
@@ -68,7 +74,7 @@ class LlmGatewayService:
                     LlmRunParams(
                         name="llm-gateway",
                         messages=[{"role": m.role, "content": m.content} for m in command.messages],
-                        answer="".join(output_tokens),
+                        answer=output_text,
                         model=used_model,
                         completion_tokens=completion_tokens,
                         feature=command.feature,

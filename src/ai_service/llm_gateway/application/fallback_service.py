@@ -9,15 +9,31 @@ logger = logging.getLogger(__name__)
 
 
 class AllFallbacksFailedError(Exception):
-    def __init__(self, attempted: list[str]) -> None:
-        super().__init__(f"모든 폴백 실패. 시도: {' → '.join(attempted)}")
-        self.attempted = attempted
+    def __init__(self, attempted: list[str], message: str | None = None) -> None:
+        super().__init__(message or f"모든 폴백 실패. 시도: {' → '.join(attempted)}")
+        self.attempted = list(attempted)
+
+
+class PartialStreamFailedError(AllFallbacksFailedError):
+    def __init__(
+        self,
+        model: str,
+        attempted: list[str],
+        cause: Exception | None = None,
+    ) -> None:
+        super().__init__(
+            attempted,
+            message=f"모델 {model} 스트리밍 도중 실패 (시도: {' → '.join(attempted)})",
+        )
+        self.model = model
+        self.cause = cause
 
 
 @dataclass(frozen=True)
 class StreamChunk:
     model: str
     token: str | None = None
+    attempted: tuple[str, ...] = ()
 
 
 class FallbackService:
@@ -40,15 +56,19 @@ class FallbackService:
 
             attempted.append(model)
             model_options = self._override_model(options, model)
+            yielded = False
 
             try:
                 async for token in self._llm.stream(messages, model_options):
-                    yield StreamChunk(model=model, token=token)
+                    yielded = True
+                    yield StreamChunk(model=model, token=token, attempted=tuple(attempted))
                 await self._breaker.record_success(model)
                 return
             except Exception as e:  # noqa: BLE001
                 logger.error("모델 %s 호출 실패: %s", model, e)
                 await self._breaker.record_failure(model)
+                if yielded:
+                    raise PartialStreamFailedError(model, attempted, cause=e) from e
 
         raise AllFallbacksFailedError(attempted)
 
@@ -64,4 +84,9 @@ class FallbackService:
         )
 
 
-__all__ = ["AllFallbacksFailedError", "FallbackService", "StreamChunk"]
+__all__ = [
+    "AllFallbacksFailedError",
+    "FallbackService",
+    "PartialStreamFailedError",
+    "StreamChunk",
+]
