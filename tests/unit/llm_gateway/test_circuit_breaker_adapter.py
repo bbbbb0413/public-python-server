@@ -119,3 +119,110 @@ async def test_can_call_allows_call_even_if_redis_save_fails(
     allowed = await adapter.can_call("model-a")
 
     assert allowed is True
+
+
+async def test_can_call_does_not_write_when_already_half_open(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened_at = 1_000_000
+    monkeypatch.setattr(cb_module, "_now_ms", lambda: opened_at + RESET_TIMEOUT_MS + 1_000)
+
+    redis_client = AsyncMock()
+    redis_client.hgetall.return_value = {
+        "status": "half-open",
+        "failureCount": str(FAILURE_THRESHOLD),
+        "openedAt": str(opened_at),
+    }
+    adapter = CircuitBreakerAdapter(redis_client)
+
+    allowed = await adapter.can_call("model-a")
+
+    assert allowed is True
+    redis_client.hset.assert_not_called()
+    redis_client.expire.assert_not_called()
+
+
+async def test_can_call_allows_call_even_if_redis_expire_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    opened_at = 1_000_000
+    monkeypatch.setattr(cb_module, "_now_ms", lambda: opened_at + RESET_TIMEOUT_MS)
+
+    redis_client = AsyncMock()
+    redis_client.hgetall.return_value = {
+        "status": "open",
+        "failureCount": str(FAILURE_THRESHOLD),
+        "openedAt": str(opened_at),
+    }
+    redis_client.expire.side_effect = ConnectionError("redis expire failed")
+    adapter = CircuitBreakerAdapter(redis_client)
+
+    allowed = await adapter.can_call("model-a")
+
+    assert allowed is True
+
+
+async def test_half_open_persisted_state_reopens_on_failure_and_closes_on_success(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    store: dict[str, dict[str, str]] = {}
+
+    async def fake_hgetall(key: str) -> dict[str, str]:
+        return dict(store.get(key, {}))
+
+    async def fake_hset(key: str, mapping: dict[str, str]) -> None:
+        store[key] = dict(mapping)
+
+    redis_client = AsyncMock()
+    redis_client.hgetall.side_effect = fake_hgetall
+    redis_client.hset.side_effect = fake_hset
+    adapter = CircuitBreakerAdapter(redis_client)
+
+    t0 = 1_000_000
+    monkeypatch.setattr(cb_module, "_now_ms", lambda: t0)
+    for _ in range(FAILURE_THRESHOLD):
+        await adapter.record_failure("model-a")
+
+    assert store["cb:model-a"]["status"] == "open"
+
+    # 타임아웃 경과 후 get_state는 Redis 쓰기 없이 half-open 반환
+    t1 = t0 + RESET_TIMEOUT_MS
+    monkeypatch.setattr(cb_module, "_now_ms", lambda: t1)
+    assert (await adapter.get_state("model-a")).status == "half-open"
+    assert store["cb:model-a"]["status"] == "open"
+
+    # can_call은 half-open 전이를 Redis에 영속화
+    assert await adapter.can_call("model-a") is True
+    assert store["cb:model-a"]["status"] == "half-open"
+
+    # half-open 상태에서 실패하면 새 openedAt으로 즉시 재개방
+    t2 = t1 + 500
+    monkeypatch.setattr(cb_module, "_now_ms", lambda: t2)
+    await adapter.record_failure("model-a")
+    assert store["cb:model-a"]["status"] == "open"
+    assert store["cb:model-a"]["openedAt"] == str(t2)
+
+    # 다시 타임아웃 경과 -> half-open -> 성공 시 closed 및 카운터 초기화
+    t3 = t2 + RESET_TIMEOUT_MS
+    monkeypatch.setattr(cb_module, "_now_ms", lambda: t3)
+    assert await adapter.can_call("model-a") is True
+    assert store["cb:model-a"]["status"] == "half-open"
+
+    await adapter.record_success("model-a")
+    snap = await adapter.get_state("model-a")
+    assert snap.status == "closed"
+    assert snap.failure_count == 0
+    assert snap.opened_at is None
+
+
+async def test_get_state_falls_back_to_closed_on_redis_read_error() -> None:
+    redis_client = AsyncMock()
+    redis_client.hgetall.side_effect = ConnectionError("redis down")
+    adapter = CircuitBreakerAdapter(redis_client)
+
+    snapshot = await adapter.get_state("model-a")
+
+    assert snapshot.status == "closed"
+    assert snapshot.failure_count == 0
+    assert snapshot.opened_at is None
+    redis_client.hset.assert_not_called()

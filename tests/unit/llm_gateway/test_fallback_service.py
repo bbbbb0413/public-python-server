@@ -85,7 +85,46 @@ async def test_partial_stream_failure_stops_without_fallback() -> None:
     assert err.model == "model-a"
     assert err.attempted == ["model-a"]
     assert err.cause is cause
+    assert err.__cause__ is cause
     assert "model-a" in str(err)
+
+
+async def test_partial_stream_failure_after_open_breaker_skip_records_only_attempted() -> None:
+    cause = RuntimeError("stream reset")
+    llm = FakeLlmProvider({"model-b": ["부분", cause], "model-c": ["호출금지"]})
+    breaker = FakeCircuitBreaker(blocked={"model-a"})
+    service = FallbackService(llm, breaker)
+
+    emitted: list[StreamChunk] = []
+    messages = [LlmMessage(role="user", content="hi")]
+
+    with pytest.raises(PartialStreamFailedError) as exc_info:
+        async for chunk in service.stream_with_fallback(
+            messages, ["model-a", "model-b", "model-c"]
+        ):
+            emitted.append(chunk)
+
+    assert [(c.model, c.token, c.attempted) for c in emitted] == [
+        ("model-b", "부분", ("model-b",))
+    ]
+    assert llm.called_models == ["model-b"]
+    assert breaker.failures == ["model-b"]
+    assert breaker.successes == []
+    assert exc_info.value.model == "model-b"
+    assert exc_info.value.attempted == ["model-b"]
+    assert exc_info.value.cause is cause
+
+
+def test_partial_stream_failed_error_defaults_and_defensive_copy() -> None:
+    source = ["model-a"]
+    err = PartialStreamFailedError("model-a", source)
+    source.append("mutated")
+
+    assert isinstance(err, AllFallbacksFailedError)
+    assert err.model == "model-a"
+    assert err.attempted == ["model-a"]
+    assert err.cause is None
+    assert "모델 model-a 스트리밍 도중 실패" in str(err)
 
 
 async def test_partial_stream_failure_after_prior_fallback_preserves_attempted_order() -> None:
