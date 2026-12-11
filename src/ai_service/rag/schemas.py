@@ -353,11 +353,12 @@ class IterationBudget:
     def of(cls, max_iterations: int, token_budget: int, timeout_ms: int) -> "IterationBudget":
         return cls(IterationBudgetProps(max_iterations, token_budget, timeout_ms))
 
+    def is_resource_exhausted(self, tokens_used: int, elapsed_ms: float) -> bool:
+        return tokens_used >= self._value.token_budget or elapsed_ms >= self._value.timeout_ms
+
     def is_exhausted(self, iterations_completed: int, tokens_used: int, elapsed_ms: float) -> bool:
-        return (
-            iterations_completed >= self._value.max_iterations
-            or tokens_used >= self._value.token_budget
-            or elapsed_ms >= self._value.timeout_ms
+        return iterations_completed >= self._value.max_iterations or self.is_resource_exhausted(
+            tokens_used, elapsed_ms
         )
 
     def get_max_iterations(self) -> int:

@@ -243,7 +243,7 @@ async def test_acceptance_criteria_1_multi_iteration_budget_exhausted_done_event
     session_repo_mock.find_by_id = AsyncMock(return_value=session)
     session_repo_mock.update = AsyncMock(return_value=session)
 
-    # max_iterations=2로 설정하여 2회차 생성 후 예산 소진 유도
+    # 1회차(4토큰) 통과 후 2회차 생성 완료(누적 8토큰) 시 실제 토큰 예산 소진 유도
     composition = RagComposition(
         ask_use_case=MagicMock(spec=AskUseCase),
         agentic_ask_use_case=agentic_use_case,
@@ -254,7 +254,7 @@ async def test_acceptance_criteria_1_multi_iteration_budget_exhausted_done_event
         get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
         delete_session_use_case=MagicMock(),
         session_repo=session_repo_mock,
-        budget=IterationBudget.of(max_iterations=2, token_budget=10000, timeout_ms=5000),
+        budget=IterationBudget.of(max_iterations=2, token_budget=8, timeout_ms=5000),
         confidence_threshold=0.9,
         hyde_max_query_words=5,
         guardrail_enabled=False,
@@ -475,3 +475,247 @@ async def test_acceptance_criteria_1_mid_stream_token_exhaustion_in_agentic_loop
     final_event = progress_events[-1]
     assert final_event["isBudgetExhausted"] is True
     assert final_event["confidence"] == 0.0
+
+
+@pytest.mark.asyncio
+async def test_acceptance_criteria_final_iteration_critique_done_event_and_session() -> None:
+    """SPEC-129 수용 기준 1 검증 (AskRequestedConsumer._process 연동):
+    Given max_iterations=2, 충분한 예산에서 1회차 미충족(0.5), 2회차 만족(0.92)
+    When AskRequestedConsumer._process를 실행하면
+    Then done 이벤트와 세션 턴에 confidence=0.92, isBudgetExhausted=False가 반영된다.
+    """
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    chunks = [
+        SimilaritySearchResult(
+            text="환불 기한은 결제일로부터 7일 이내입니다.",
+            score=0.91,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-refund", file_name="refund.pdf", chunk_index=0
+            ),
+        )
+    ]
+    mock_hybrid_search = AsyncMock(spec=HybridSearchUseCase)
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    mock_llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    async def fake_stream(_command):
+        yield "환불은 7일 이내 가능합니다."
+
+    mock_llm_gateway.stream.side_effect = fake_stream
+
+    mock_prompt_service = AsyncMock(spec=PromptService)
+    mock_prompt_service.execute.return_value = PromptTemplate.create(
+        "rag-qa-system", "Context: {{context}}", ["context"]
+    )
+
+    mock_critique = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique.generate.side_effect = [
+        Critique.of(
+            answered=False,
+            missing=["환불 기한"],
+            next_query="환불 기한 세부 규정",
+            confidence=0.5,
+        ),
+        Critique.of(answered=True, missing=[], next_query="", confidence=0.92),
+    ]
+
+    mock_refiner = MagicMock(spec=QueryRefinerService)
+    mock_refiner.refine.return_value = "환불 기한 세부 규정"
+
+    agentic_use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_prompt_service,
+        critique_generator=mock_critique,
+        query_refiner=mock_refiner,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+    )
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "complex"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session = ConversationSession.create("user-qa-129", "환불 기한 안내")
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=session)
+    session_repo_mock.update = AsyncMock(return_value=session)
+
+    composition = RagComposition(
+        ask_use_case=MagicMock(spec=AskUseCase),
+        agentic_ask_use_case=agentic_use_case,
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(max_iterations=2, token_budget=30000, timeout_ms=20000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+
+    message = AskRequestedMessage(
+        job_id="job-qa-129-final-critique",
+        user_id="user-qa-129",
+        question="환불 기한과 절차를 알려주세요",
+        session_id=session.get_session_id(),
+    )
+    await consumer._process(message)
+
+    assert mock_critique.generate.await_count == 2
+    assert mock_refiner.refine.call_count == 1
+
+    done_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    done_payload = json.loads(done_calls[0].args[1]["data"])
+    assert done_payload["confidence"] == 0.92
+    assert done_payload["missing"] == []
+    assert done_payload["isBudgetExhausted"] is False
+    assert done_payload["refinedQueries"] == ["환불 기한 세부 규정"]
+
+    session_repo_mock.update.assert_awaited_once()
+    saved_session: ConversationSession = session_repo_mock.update.await_args.args[0]
+    assistant_turn = saved_session.turns[-1]
+    assert assistant_turn.confidence == 0.92
+    assert assistant_turn.missing == []
+    assert assistant_turn.is_budget_exhausted is False
+    assert assistant_turn.refined_queries == ["환불 기한 세부 규정"]
+
+
+@pytest.mark.asyncio
+async def test_acceptance_criteria_final_iteration_unsatisfied_preserves_missing_in_done() -> None:
+    """SPEC-129 수용 기준 2 검증 (AskRequestedConsumer._process 연동):
+    Given max_iterations=2에서 2회차 비평이 미충족(confidence=0.55)일 때
+    When AskRequestedConsumer._process를 실행하면
+    Then done 이벤트와 세션 턴에 실제 confidence, missing과
+    isBudgetExhausted=False가 저장된다.
+    """
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    chunks = [
+        SimilaritySearchResult(
+            text="기본 수수료 정책 내용",
+            score=0.86,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-fee", file_name="fee.pdf", chunk_index=0
+            ),
+        )
+    ]
+    mock_hybrid_search = AsyncMock(spec=HybridSearchUseCase)
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    mock_llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    async def fake_stream(_command):
+        yield "기본 수수료는 10%입니다."
+
+    mock_llm_gateway.stream.side_effect = fake_stream
+
+    mock_prompt_service = AsyncMock(spec=PromptService)
+    mock_prompt_service.execute.return_value = PromptTemplate.create(
+        "rag-qa-system", "Context: {{context}}", ["context"]
+    )
+
+    mock_critique = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique.generate.side_effect = [
+        Critique.of(
+            answered=False,
+            missing=["수수료 예외 규정"],
+            next_query="수수료 예외 규정",
+            confidence=0.4,
+        ),
+        Critique.of(
+            answered=False,
+            missing=["수수료 예외 규정"],
+            next_query="수수료 예외 세부 조항",
+            confidence=0.55,
+        ),
+    ]
+
+    mock_refiner = MagicMock(spec=QueryRefinerService)
+    mock_refiner.refine.return_value = "수수료 예외 규정"
+
+    agentic_use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_prompt_service,
+        critique_generator=mock_critique,
+        query_refiner=mock_refiner,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+    )
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "complex"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session = ConversationSession.create("user-qa-129", "수수료 예외 질문")
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=session)
+    session_repo_mock.update = AsyncMock(return_value=session)
+
+    composition = RagComposition(
+        ask_use_case=MagicMock(spec=AskUseCase),
+        agentic_ask_use_case=agentic_use_case,
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(max_iterations=2, token_budget=30000, timeout_ms=20000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+
+    message = AskRequestedMessage(
+        job_id="job-qa-129-final-unsatisfied",
+        user_id="user-qa-129",
+        question="수수료 예외 규정을 알려주세요",
+        session_id=session.get_session_id(),
+    )
+    await consumer._process(message)
+
+    assert mock_critique.generate.await_count == 2
+    assert mock_refiner.refine.call_count == 1
+
+    done_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    done_payload = json.loads(done_calls[0].args[1]["data"])
+    assert done_payload["confidence"] == 0.55
+    assert done_payload["missing"] == ["수수료 예외 규정"]
+    assert done_payload["isBudgetExhausted"] is False
+
+    session_repo_mock.update.assert_awaited_once()
+    saved_session: ConversationSession = session_repo_mock.update.await_args.args[0]
+    assistant_turn = saved_session.turns[-1]
+    assert assistant_turn.confidence == 0.55
+    assert assistant_turn.missing == ["수수료 예외 규정"]
+    assert assistant_turn.is_budget_exhausted is False

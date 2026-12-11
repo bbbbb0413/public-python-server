@@ -230,7 +230,8 @@ async def test_agentic_ask_budget_exhausted_progress_events(
     rag_validator: RagContentValidator,
     secret_pii_scanner: SecretPiiScanner,
 ):
-    # 1회차 완료 후 2회차에서 max_iterations=2로 인해 generating 직후 budget 소진되는 경우
+    # 1회차 완료(3토큰) 후 2회차 생성 완료 시점(누적 6토큰)에서
+    # token_budget=6으로 자원 예산이 소진되는 경우
     mock_critique_generator.generate.return_value = Critique.of(
         answered=False,
         missing=["남은 정보"],
@@ -256,7 +257,7 @@ async def test_agentic_ask_budget_exhausted_progress_events(
 
     command = AgenticAskCommand(
         question="질문",
-        budget=IterationBudget.of(max_iterations=2, token_budget=1000, timeout_ms=5000),
+        budget=IterationBudget.of(max_iterations=2, token_budget=6, timeout_ms=5000),
         confidence_threshold=0.8,
     )
 
@@ -1349,10 +1350,10 @@ async def test_agentic_ask_preserves_previous_confidence_when_exhausted_in_subse
         on_progress=on_progress,
     )
 
-    # max_iterations=2로 2회차 generating 직후 소진 유도
+    # 1회차 3토큰 통과 후 2회차 6토큰 도달 시 토큰 예산 소진 유도
     command = AgenticAskCommand(
         question="2회차 예산 소진 질문",
-        budget=IterationBudget.of(max_iterations=2, token_budget=1000, timeout_ms=5000),
+        budget=IterationBudget.of(max_iterations=2, token_budget=6, timeout_ms=5000),
         confidence_threshold=0.8,
     )
 
@@ -1476,7 +1477,7 @@ async def test_agentic_ask_preserves_zero_confidence_from_previous_critique_when
 
     command = AgenticAskCommand(
         question="2회차 예산 소진 시 0.0 보존 질문",
-        budget=IterationBudget.of(max_iterations=2, token_budget=1000, timeout_ms=5000),
+        budget=IterationBudget.of(max_iterations=2, token_budget=6, timeout_ms=5000),
         confidence_threshold=0.8,
     )
 
@@ -1489,6 +1490,349 @@ async def test_agentic_ask_preserves_zero_confidence_from_previous_critique_when
     assert final_event["confidence"] == 0.0
     assert final_event["missing"] == []
     assert final_event["isBudgetExhausted"] is True
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_final_iteration_runs_critique_and_completes_when_satisfied(
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+):
+    # SPEC-129 AC 1:
+    # max_iterations=2, 충분한 자원 예산에서 1회차 미충족 -> 2회차 비평 정상 실행 후 만족 완료
+    mock_critique_generator.generate.side_effect = [
+        Critique.of(
+            answered=False,
+            missing=["환불 기한"],
+            next_query="환불 기한 세부 규정",
+            confidence=0.5,
+        ),
+        Critique.of(answered=True, missing=[], next_query="", confidence=0.92),
+    ]
+    mock_query_refiner.refine.return_value = "환불 기한 세부 규정"
+
+    events: list[dict] = []
+
+    async def on_progress(data: dict) -> None:
+        events.append(data)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        on_progress=on_progress,
+    )
+
+    command = AgenticAskCommand(
+        question="환불 정책 안내",
+        budget=IterationBudget.of(max_iterations=2, token_budget=30000, timeout_ms=20000),
+        confidence_threshold=0.8,
+    )
+
+    chunks = [c async for c in use_case.execute(command)]
+
+    assert "".join(chunks) == "테스트 답변입니다.\n\n테스트 답변입니다."
+    assert not any(c.startswith("__CONFIDENCE:") for c in chunks)
+    assert mock_critique_generator.generate.await_count == 2
+    assert mock_query_refiner.refine.call_count == 1
+
+    final_event = events[-1]
+    assert final_event == {
+        "iteration": 2,
+        "phase": "critiquing",
+        "confidence": 0.92,
+        "missing": [],
+        "refinedQueries": ["환불 기한 세부 규정"],
+    }
+    assert "isBudgetExhausted" not in final_event
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_final_iteration_runs_critique_and_preserves_unsatisfied_result(
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+):
+    # SPEC-129 AC 2:
+    # max_iterations=2에서 2회차 비평이 기준 미달이어도 3회차로 넘어가지 않고 실제 비평 결과 유지
+    mock_critique_generator.generate.side_effect = [
+        Critique.of(
+            answered=False,
+            missing=["환불 기한"],
+            next_query="환불 기한",
+            confidence=0.4,
+        ),
+        Critique.of(
+            answered=False,
+            missing=["수수료 예외 규정"],
+            next_query="수수료 예외 규정",
+            confidence=0.55,
+        ),
+    ]
+    mock_query_refiner.refine.return_value = "환불 기한 검색"
+
+    events: list[dict] = []
+
+    async def on_progress(data: dict) -> None:
+        events.append(data)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        on_progress=on_progress,
+    )
+
+    command = AgenticAskCommand(
+        question="환불 및 수수료 정책",
+        budget=IterationBudget.of(max_iterations=2, token_budget=30000, timeout_ms=20000),
+        confidence_threshold=0.8,
+    )
+
+    chunks = [c async for c in use_case.execute(command)]
+
+    assert "".join(chunks) == "테스트 답변입니다.\n\n테스트 답변입니다."
+    assert not any(c.startswith("__CONFIDENCE:") for c in chunks)
+    assert mock_hybrid_search.execute.await_count == 2
+    assert mock_critique_generator.generate.await_count == 2
+    assert mock_query_refiner.refine.call_count == 1
+
+    final_event = events[-1]
+    assert final_event == {
+        "iteration": 2,
+        "phase": "critiquing",
+        "confidence": 0.55,
+        "missing": ["수수료 예외 규정"],
+        "refinedQueries": ["환불 기한 검색"],
+    }
+    assert "isBudgetExhausted" not in final_event
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("answered", "confidence", "missing"),
+    [
+        (True, 0.91, []),
+        (False, 0.52, ["추가 근거 필요"]),
+    ],
+)
+async def test_agentic_ask_max_iterations_one_runs_critique_without_refining(
+    answered: bool,
+    confidence: float,
+    missing: list[str],
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+):
+    # SPEC-129 AC 3:
+    # max_iterations=1, 충분한 자원 예산에서 1회차 비평이 정상 실행되고 정제 없이 종료
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=answered,
+        missing=missing,
+        next_query="보완 쿼리",
+        confidence=confidence,
+    )
+
+    events: list[dict] = []
+
+    async def on_progress(data: dict) -> None:
+        events.append(data)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        on_progress=on_progress,
+    )
+
+    command = AgenticAskCommand(
+        question="단일 회차 비평 검증 질문",
+        budget=IterationBudget.of(max_iterations=1, token_budget=30000, timeout_ms=20000),
+        confidence_threshold=0.8,
+    )
+
+    chunks = [c async for c in use_case.execute(command)]
+
+    assert "".join(chunks) == "테스트 답변입니다."
+    assert not any(c.startswith("__CONFIDENCE:") for c in chunks)
+    assert mock_critique_generator.generate.await_count == 1
+    mock_query_refiner.refine.assert_not_called()
+
+    final_event = events[-1]
+    assert final_event == {
+        "iteration": 1,
+        "phase": "critiquing",
+        "confidence": confidence,
+        "missing": missing,
+    }
+    assert "isBudgetExhausted" not in final_event
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_stops_after_critique_when_timeout_exhausted_during_critique(
+    monkeypatch: pytest.MonkeyPatch,
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+):
+    # SPEC-129 AC 5:
+    # 1회차 비평 도중 timeout_ms에 도달하면 2회차로 넘어가지 않고 방금 수행한 실제 비평 결과 유지
+    current_time = 100.0
+
+    def fake_monotonic() -> float:
+        return current_time
+
+    monkeypatch.setattr(
+        "ai_service.rag.application.agentic_ask_use_case.time.monotonic", fake_monotonic
+    )
+
+    async def slow_critique(_q, _raw, _chunks, _tenant) -> Critique:
+        nonlocal current_time
+        # 비평 수행 중 6초 경과 -> timeout_ms=5000 초과
+        current_time += 6.0
+        return Critique.of(
+            answered=False,
+            missing=["상세 수수료 표"],
+            next_query="상세 수수료 표",
+            confidence=0.45,
+        )
+
+    mock_critique_generator.generate.side_effect = slow_critique
+
+    events: list[dict] = []
+
+    async def on_progress(data: dict) -> None:
+        events.append(data)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        on_progress=on_progress,
+    )
+
+    command = AgenticAskCommand(
+        question="비평 중 타임아웃 테스트",
+        budget=IterationBudget.of(max_iterations=3, token_budget=30000, timeout_ms=5000),
+        confidence_threshold=0.8,
+    )
+
+    chunks = [c async for c in use_case.execute(command)]
+
+    assert "".join(chunks) == "테스트 답변입니다."
+    assert not any(c.startswith("__CONFIDENCE:") for c in chunks)
+    assert mock_hybrid_search.execute.await_count == 1
+    assert mock_critique_generator.generate.await_count == 1
+    mock_query_refiner.refine.assert_not_called()
+
+    final_event = events[-1]
+    assert final_event == {
+        "iteration": 1,
+        "phase": "critiquing",
+        "confidence": 0.45,
+        "missing": ["상세 수수료 표"],
+    }
+    assert "isBudgetExhausted" not in final_event
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_critique_exception_falls_back_safely_without_aborting_stream(
+    caplog: pytest.LogCaptureFixture,
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+):
+    # SPEC-129 AC 6:
+    # 비평 LLM 호출이 예외를 던지더라도 스트림을 에러로 중단시키지 않고 경고 로그 후 안전 폴백 종료
+    mock_critique_generator.generate.side_effect = [
+        Critique.of(
+            answered=False,
+            missing=["추가 항목"],
+            next_query="추가 항목 검색",
+            confidence=0.4,
+        ),
+        RuntimeError("Critique LLM 일시 장애"),
+    ]
+    mock_query_refiner.refine.return_value = "추가 항목 검색"
+
+    events: list[dict] = []
+
+    async def on_progress(data: dict) -> None:
+        events.append(data)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        on_progress=on_progress,
+    )
+
+    command = AgenticAskCommand(
+        question="비평 예외 폴백 테스트",
+        budget=IterationBudget.of(max_iterations=2, token_budget=30000, timeout_ms=20000),
+        confidence_threshold=0.8,
+    )
+
+    with caplog.at_level("WARNING"):
+        chunks = [c async for c in use_case.execute(command)]
+
+    assert "".join(chunks) == "테스트 답변입니다.\n\n테스트 답변입니다."
+    assert not any(c.startswith("__CONFIDENCE:") for c in chunks)
+    assert mock_critique_generator.generate.await_count == 2
+    assert any(
+        "AgenticAskUseCase 비평 생성 실패 (안전 폴백 적용): iteration=2" in rec.message
+        for rec in caplog.records
+    )
+
+    final_event = events[-1]
+    assert final_event == {
+        "iteration": 2,
+        "phase": "critiquing",
+        "confidence": 0.0,
+        "missing": [],
+        "refinedQueries": ["추가 항목 검색"],
+    }
+    assert "isBudgetExhausted" not in final_event
 
 
 

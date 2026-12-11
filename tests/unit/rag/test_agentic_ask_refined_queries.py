@@ -239,7 +239,7 @@ async def test_agentic_ask_budget_exhausted_emits_refined_queries(
 
     command = AgenticAskCommand(
         question="예산 초과 테스트 질문",
-        budget=IterationBudget.of(max_iterations=2, token_budget=1000, timeout_ms=5000),
+        budget=IterationBudget.of(max_iterations=2, token_budget=6, timeout_ms=5000),
         confidence_threshold=0.8,
         on_progress=on_progress,
     )
@@ -247,9 +247,10 @@ async def test_agentic_ask_budget_exhausted_emits_refined_queries(
     [c async for c in use_case.execute(command)]
 
     # 1회차: searching(0) -> generating(1) -> critiquing(2) -> refining(3)
-    # 2회차: searching(4) -> generating(5) -> critiquing(6) -> 예산 초과 generating(7)
+    # 2회차: searching(4) -> generating(5) -> 토큰 예산 초과 generating(6)
     final_event = events[-1]
     assert final_event["phase"] == "generating"
+    assert final_event.get("isBudgetExhausted") is True
     assert final_event.get("refinedQueries") == ["정제쿼리1"]
 
 
