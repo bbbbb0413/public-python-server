@@ -150,7 +150,6 @@ class AgenticAskUseCase:
 
             async def _stream_with_budget(
                 msgs: list[LlmMessage] = messages,
-                it: int = iteration,
                 used_tokens: int = tokens_used,
             ) -> AsyncIterator[str]:
                 nonlocal budget_exhausted
@@ -162,7 +161,7 @@ class AgenticAskUseCase:
                     cur_tok = -(-raw_chars // APPROX_CHARS_PER_TOKEN)
                     el_ms = (time.monotonic() - start_time) * 1000
                     yield raw_token
-                    if command.budget.is_exhausted(it - 1, used_tokens + cur_tok, el_ms):
+                    if command.budget.is_resource_exhausted(used_tokens + cur_tok, el_ms):
                         budget_exhausted = True
                         break
 
@@ -173,9 +172,7 @@ class AgenticAskUseCase:
 
                 current_tokens = -(-len("".join(collected)) // APPROX_CHARS_PER_TOKEN)
                 elapsed_ms = (time.monotonic() - start_time) * 1000
-                if command.budget.is_exhausted(
-                    iteration - 1, tokens_used + current_tokens, elapsed_ms
-                ):
+                if command.budget.is_resource_exhausted(tokens_used + current_tokens, elapsed_ms):
                     budget_exhausted = True
                     break
 
@@ -183,7 +180,7 @@ class AgenticAskUseCase:
             tokens_used += -(-len(raw) // APPROX_CHARS_PER_TOKEN)
 
             elapsed_ms = (time.monotonic() - start_time) * 1000
-            if budget_exhausted or command.budget.is_exhausted(iteration, tokens_used, elapsed_ms):
+            if budget_exhausted or command.budget.is_resource_exhausted(tokens_used, elapsed_ms):
                 last_confidence = 0.0
                 last_missing = []
                 confidence_meta = {
@@ -207,13 +204,38 @@ class AgenticAskUseCase:
                 callback, iteration, "critiquing", last_confidence, last_missing
             )
 
-            critique = await self._critique_generator.generate(
-                search_question, raw, chunks, tenant
-            )
+            try:
+                critique = await self._critique_generator.generate(
+                    search_question, raw, chunks, tenant
+                )
+            except Exception:
+                logger.warning(
+                    "AgenticAskUseCase 비평 생성 실패 (안전 폴백 적용): iteration=%d",
+                    iteration,
+                    exc_info=True,
+                )
+                last_confidence = 0.0
+                last_missing = []
+                await self._emit_progress(
+                    callback,
+                    iteration,
+                    "critiquing",
+                    last_confidence,
+                    last_missing,
+                    refined_queries=refined_queries,
+                )
+                return
+
             last_confidence = critique.get_confidence()
             last_missing = critique.get_missing()
 
-            if critique.is_satisfied(command.confidence_threshold):
+            if (
+                critique.is_satisfied(command.confidence_threshold)
+                or iteration >= command.budget.get_max_iterations()
+                or command.budget.is_resource_exhausted(
+                    tokens_used, (time.monotonic() - start_time) * 1000
+                )
+            ):
                 await self._emit_progress(
                     callback,
                     iteration,

@@ -173,7 +173,7 @@ async def test_agentic_ask_subsequent_iteration_exhausted_normalizes_to_zero_and
 
     command = AgenticAskCommand(
         question="2회차 예산 소진 테스트",
-        budget=IterationBudget.of(max_iterations=2, token_budget=1000, timeout_ms=5000),
+        budget=IterationBudget.of(max_iterations=2, token_budget=6, timeout_ms=5000),
         confidence_threshold=0.8,
     )
 

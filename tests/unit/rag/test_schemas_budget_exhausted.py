@@ -3,6 +3,7 @@ from datetime import UTC, datetime
 from ai_service.rag.schemas import (
     ConversationSession,
     ConversationTurn,
+    IterationBudget,
     RestoreProps,
     SessionTurnOut,
     TurnRecord,
@@ -81,3 +82,21 @@ def test_session_turn_out_from_domain_with_is_budget_exhausted():
     dto_default = SessionTurnOut.from_domain(turn_default)
     assert dto_default.is_budget_exhausted is False
     assert dto_default.model_dump(by_alias=True)["isBudgetExhausted"] is False
+
+
+def test_iteration_budget_is_resource_exhausted_checks_only_tokens_and_timeout():
+    budget = IterationBudget.of(max_iterations=2, token_budget=100, timeout_ms=5000)
+
+    assert budget.is_resource_exhausted(tokens_used=99, elapsed_ms=4999.9) is False
+    assert budget.is_resource_exhausted(tokens_used=100, elapsed_ms=100.0) is True
+    assert budget.is_resource_exhausted(tokens_used=10, elapsed_ms=5000.0) is True
+    assert budget.is_resource_exhausted(tokens_used=150, elapsed_ms=6000.0) is True
+
+
+def test_iteration_budget_is_exhausted_preserves_backward_compatibility():
+    budget = IterationBudget.of(max_iterations=2, token_budget=100, timeout_ms=5000)
+
+    assert budget.is_exhausted(iterations_completed=1, tokens_used=50, elapsed_ms=1000.0) is False
+    assert budget.is_exhausted(iterations_completed=2, tokens_used=10, elapsed_ms=100.0) is True
+    assert budget.is_exhausted(iterations_completed=0, tokens_used=100, elapsed_ms=100.0) is True
+    assert budget.is_exhausted(iterations_completed=0, tokens_used=10, elapsed_ms=5000.0) is True
