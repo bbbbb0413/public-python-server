@@ -1151,3 +1151,259 @@ async def test_build_rag_messages_fetches_prompt_when_template_not_passed(
 
     assert len(messages) == 2
     mock_get_active_prompt.execute.assert_awaited_once_with("rag-qa-system", "user-x")
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_emits_critiquing_progress_before_critique_generate(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    call_order: list[tuple[str, object]] = []
+
+    async def on_progress(payload: dict[str, object]) -> None:
+        call_order.append(("progress", payload))
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+
+    async def fake_generate(question: str, answer: str, used_chunks: list, tenant: str) -> Critique:
+        call_order.append(("generate", question))
+        return Critique.of(answered=True, missing=[], next_query="", confidence=0.9)
+
+    mock_critique_generator.generate.side_effect = fake_generate
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    command = AskCommand(question="진행 이벤트 테스트 질문", on_progress=on_progress)
+    results = [chunk async for chunk in use_case.execute(command)]
+
+    assert call_order == [
+        ("progress", {"iteration": 0, "phase": "critiquing"}),
+        ("generate", "진행 이벤트 테스트 질문"),
+    ]
+    assert results[-1].startswith("__CONFIDENCE:")
+    meta = json.loads(results[-1][len("__CONFIDENCE:") :])
+    assert meta == {"confidence": 0.9, "missing": []}
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_skips_critiquing_progress_when_no_chunks(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[], query_embedding=[0.1, 0.2]
+    )
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    progress_events: list[dict[str, object]] = []
+
+    async def on_progress(payload: dict[str, object]) -> None:
+        progress_events.append(payload)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    command = AskCommand(question="청크 없음 질문", on_progress=on_progress)
+    results = [chunk async for chunk in use_case.execute(command)]
+
+    assert progress_events == []
+    mock_critique_generator.generate.assert_not_called()
+    assert results[0].startswith("__CONFIDENCE:")
+    assert json.loads(results[0][len("__CONFIDENCE:") :]) == {"confidence": 0.0, "missing": []}
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_skips_critiquing_progress_when_critique_generator_is_none(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    progress_events: list[dict[str, object]] = []
+
+    async def on_progress(payload: dict[str, object]) -> None:
+        progress_events.append(payload)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=None,
+    )
+
+    command = AskCommand(question="비평기 미주입 질문", on_progress=on_progress)
+    results = [chunk async for chunk in use_case.execute(command)]
+
+    assert progress_events == []
+    assert results[-1].startswith("__CONFIDENCE:")
+    assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.0, "missing": []}
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_supports_sync_on_progress_callback(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    progress_events: list[dict[str, object]] = []
+
+    def sync_on_progress(payload: dict[str, object]) -> None:
+        progress_events.append(payload)
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.88
+    )
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    command = AskCommand(question="동기 콜백 질문", on_progress=sync_on_progress)
+    results = [chunk async for chunk in use_case.execute(command)]
+
+    assert progress_events == [{"iteration": 0, "phase": "critiquing"}]
+    assert results[-1].startswith("__CONFIDENCE:")
+    assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.88, "missing": []}
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async_callback", [False, True])
+async def test_ask_use_case_isolates_on_progress_exception_and_completes_critique(
+    is_async_callback: bool,
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    def failing_sync_callback(_payload: dict[str, object]) -> None:
+        raise RuntimeError("sync progress error")
+
+    async def failing_async_callback(_payload: dict[str, object]) -> None:
+        raise RuntimeError("async progress error")
+
+    callback = failing_async_callback if is_async_callback else failing_sync_callback
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.91
+    )
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    with caplog.at_level("WARNING"):
+        command = AskCommand(question="콜백 예외 질문", on_progress=callback)
+        results = [chunk async for chunk in use_case.execute(command)]
+
+    mock_critique_generator.generate.assert_awaited_once()
+    assert results[-1].startswith("__CONFIDENCE:")
+    assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.91, "missing": []}
+    assert any(record.levelname == "WARNING" for record in caplog.records)

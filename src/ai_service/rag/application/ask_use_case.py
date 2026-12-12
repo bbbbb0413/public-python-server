@@ -1,4 +1,5 @@
 import hashlib
+import inspect
 import json
 import logging
 from collections.abc import AsyncIterator
@@ -12,6 +13,7 @@ from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 from ai_service.prompt.schemas import PromptTemplate
 from ai_service.prompt.service import PromptService
 from ai_service.rag.application.ask_command import AskCommand
+from ai_service.rag.application.command.agentic_ask_command import ProgressCallback
 from ai_service.rag.application.command.hybrid_search_command import HybridSearchCommand
 from ai_service.rag.application.conversational_query_rewriter_service import (
     ConversationalQueryRewriter,
@@ -135,7 +137,13 @@ class AskUseCase:
         if cached:
             yield cached
             if chunks:
-                yield await self._critique_meta(command.question, cached, chunks, tenant)
+                yield await self._critique_meta(
+                    search_question,
+                    cached,
+                    chunks,
+                    tenant,
+                    on_progress=command.on_progress,
+                )
             return
 
         if self._semantic_cache_enabled:
@@ -146,7 +154,11 @@ class AskUseCase:
                 yield semantic_hit.answer
                 if chunks:
                     yield await self._critique_meta(
-                        command.question, semantic_hit.answer, chunks, tenant
+                        search_question,
+                        semantic_hit.answer,
+                        chunks,
+                        tenant,
+                        on_progress=command.on_progress,
                     )
                 return
 
@@ -172,7 +184,13 @@ class AskUseCase:
             )
 
         if chunks:
-            yield await self._critique_meta(command.question, answer, chunks, tenant)
+            yield await self._critique_meta(
+                search_question,
+                answer,
+                chunks,
+                tenant,
+                on_progress=command.on_progress,
+            )
 
     async def _critique_meta(
         self,
@@ -180,10 +198,12 @@ class AskUseCase:
         answer: str,
         chunks: list[SimilaritySearchResult],
         tenant: str,
+        on_progress: ProgressCallback | None = None,
     ) -> str:
         confidence = 0.0
         critique_missing: list[str] = []
         if self._critique_generator is not None:
+            await self._emit_progress(on_progress, {"iteration": 0, "phase": "critiquing"})
             try:
                 critique = await self._critique_generator.generate(question, answer, chunks, tenant)
                 confidence = critique.get_confidence()
@@ -198,6 +218,20 @@ class AskUseCase:
                 critique_missing = []
         confidence_meta = json.dumps({"confidence": confidence, "missing": critique_missing})
         return f"__CONFIDENCE:{confidence_meta}"
+
+    @staticmethod
+    async def _emit_progress(
+        callback: ProgressCallback | None,
+        payload: dict[str, Any],
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            res = callback(payload)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            logger.warning("AskUseCase progress 발행 실패: %s", payload, exc_info=True)
 
     @staticmethod
     def _build_prompt_fingerprint(prompt_template: PromptTemplate) -> str:
