@@ -1530,4 +1530,92 @@ async def test_ask_requested_consumer_complex_exhausted_budget_no_chunks_zero_co
     assert done_data["isBudgetExhausted"] is True
 
 
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_simple_relays_on_progress_critiquing():
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_ask_execute(command) -> AsyncIterator[str]:
+        yield (
+            "__SOURCES:"
+            + json.dumps(
+                [
+                    {
+                        "fileName": "guide.pdf",
+                        "chunkIndex": 0,
+                        "documentId": "doc-1",
+                        "snippet": "문서 내용",
+                        "score": 0.9,
+                    }
+                ]
+            )
+        )
+        yield "단순 답변입니다."
+        assert command.on_progress is not None
+        await command.on_progress({"iteration": 0, "phase": "critiquing"})
+        yield '__CONFIDENCE:{"confidence": 0.87, "missing": []}'
+
+    ask_use_case_mock.execute.side_effect = fake_ask_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(return_value=None)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+
+    message = AskRequestedMessage(
+        job_id="test-job-simple-critiquing",
+        user_id="user-1",
+        question="단순 질의",
+    )
+    await consumer._process(message)
+
+    progress_payloads = [
+        json.loads(call.args[1]["data"])
+        for call in redis_mock.xadd.await_args_list
+        if call.args[1].get("type") == "progress"
+    ]
+    assert progress_payloads == [
+        {"iteration": 0, "phase": "searching"},
+        {"iteration": 0, "phase": "generating"},
+        {"iteration": 0, "phase": "critiquing"},
+    ]
+
+    all_events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    last_token_idx = max(i for i, e in enumerate(all_events) if e.get("type") == "token")
+    critiquing_idx = next(
+        i
+        for i, e in enumerate(all_events)
+        if e.get("type") == "progress" and json.loads(e["data"]).get("phase") == "critiquing"
+    )
+    done_idx = next(i for i, e in enumerate(all_events) if e.get("type") == "done")
+    assert last_token_idx < critiquing_idx < done_idx
+
+
 

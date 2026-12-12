@@ -1,3 +1,4 @@
+import json
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -12,13 +13,16 @@ from ai_service.rag.application.ask_use_case import AskUseCase
 from ai_service.rag.application.conversational_query_rewriter_service import (
     ConversationalQueryRewriter,
 )
+from ai_service.rag.application.critique_generator_service import CritiqueGeneratorService
 from ai_service.rag.application.filter.rag_content_validator import RagContentValidator
 from ai_service.rag.application.filter.secret_pii_scanner import SecretPiiScanner
 from ai_service.rag.application.hybrid_search_use_case import (
     HybridSearchResult,
     HybridSearchUseCase,
 )
+from ai_service.rag.infrastructure.cache.redis_semantic_cache_adapter import SemanticCacheHit
 from ai_service.rag.repository import ConversationSessionRepository
+from ai_service.rag.schemas import Critique
 
 
 @pytest.fixture
@@ -167,3 +171,189 @@ async def test_ask_use_case_does_not_emit_rewritten_query_when_same_question(
     chunks = [chunk async for chunk in use_case.execute(command)]
 
     assert not any(c.startswith("__REWRITTEN_QUERY:") for c in chunks)
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_passes_rewritten_question_to_critique_on_new_generation(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.return_value = "산업안전보건법 적용 대상"
+
+    call_order: list[tuple[str, object]] = []
+
+    async def on_progress(payload: dict[str, object]) -> None:
+        call_order.append(("progress", payload))
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+
+    async def fake_generate(question: str, answer: str, chunks: list, tenant: str) -> Critique:
+        call_order.append(("generate", question))
+        return Critique.of(answered=True, missing=[], next_query="", confidence=0.92)
+
+    mock_critique_generator.generate.side_effect = fake_generate
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    command = AskCommand(
+        question="그 법률 적용 대상은?",
+        conversation_history=[{"role": "user", "content": "산업안전보건법에 대해 알려줘"}],
+        on_progress=on_progress,
+    )
+    results = [chunk async for chunk in use_case.execute(command)]
+
+    expected_chunks = mock_hybrid_search.execute.return_value.chunks
+    mock_critique_generator.generate.assert_awaited_once_with(
+        "산업안전보건법 적용 대상", "답변입니다.", expected_chunks, "default"
+    )
+    assert call_order == [
+        ("progress", {"iteration": 0, "phase": "critiquing"}),
+        ("generate", "산업안전보건법 적용 대상"),
+    ]
+    assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.92, "missing": []}
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_passes_rewritten_question_to_critique_on_l1_cache_hit(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.return_value = "산업안전보건법 적용 대상"
+    mock_llm_cache.get.return_value = "L1 캐시된 답변입니다."
+
+    call_order: list[tuple[str, object]] = []
+
+    async def on_progress(payload: dict[str, object]) -> None:
+        call_order.append(("progress", payload))
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+
+    async def fake_generate(question: str, answer: str, chunks: list, tenant: str) -> Critique:
+        call_order.append(("generate", question))
+        return Critique.of(answered=True, missing=[], next_query="", confidence=0.95)
+
+    mock_critique_generator.generate.side_effect = fake_generate
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    command = AskCommand(
+        question="그 법률 적용 대상은?",
+        conversation_history=[{"role": "user", "content": "산업안전보건법에 대해 알려줘"}],
+        on_progress=on_progress,
+    )
+    results = [chunk async for chunk in use_case.execute(command)]
+
+    expected_chunks = mock_hybrid_search.execute.return_value.chunks
+    mock_critique_generator.generate.assert_awaited_once_with(
+        "산업안전보건법 적용 대상", "L1 캐시된 답변입니다.", expected_chunks, "default"
+    )
+    assert call_order == [
+        ("progress", {"iteration": 0, "phase": "critiquing"}),
+        ("generate", "산업안전보건법 적용 대상"),
+    ]
+    assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.95, "missing": []}
+    mock_llm_gateway.stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_passes_rewritten_question_to_critique_on_l2_semantic_cache_hit(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.return_value = "산업안전보건법 적용 대상"
+    mock_llm_cache.get.return_value = None
+    settings.semantic_cache_enabled = True
+    mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+        answer="L2 시맨틱 캐시된 답변입니다.",
+        score=0.93,
+    )
+
+    call_order: list[tuple[str, object]] = []
+
+    async def on_progress(payload: dict[str, object]) -> None:
+        call_order.append(("progress", payload))
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+
+    async def fake_generate(question: str, answer: str, chunks: list, tenant: str) -> Critique:
+        call_order.append(("generate", question))
+        return Critique.of(answered=True, missing=[], next_query="", confidence=0.89)
+
+    mock_critique_generator.generate.side_effect = fake_generate
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    command = AskCommand(
+        question="그 법률 적용 대상은?",
+        conversation_history=[{"role": "user", "content": "산업안전보건법에 대해 알려줘"}],
+        on_progress=on_progress,
+    )
+    results = [chunk async for chunk in use_case.execute(command)]
+
+    expected_chunks = mock_hybrid_search.execute.return_value.chunks
+    mock_critique_generator.generate.assert_awaited_once_with(
+        "산업안전보건법 적용 대상", "L2 시맨틱 캐시된 답변입니다.", expected_chunks, "default"
+    )
+    assert call_order == [
+        ("progress", {"iteration": 0, "phase": "critiquing"}),
+        ("generate", "산업안전보건법 적용 대상"),
+    ]
+    assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.89, "missing": []}
+    mock_llm_gateway.stream.assert_not_called()

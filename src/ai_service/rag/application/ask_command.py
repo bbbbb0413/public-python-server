@@ -1,5 +1,7 @@
 from dataclasses import dataclass
 
+from ai_service.rag.application.command.agentic_ask_command import ProgressCallback
+
 
 @dataclass(frozen=True)
 class AskCommand:
@@ -10,3 +12,4 @@ class AskCommand:
     user_id: str | None = None
     conversation_history: list[dict[str, str]] | None = None
     session_id: str | None = None
+    on_progress: ProgressCallback | None = None
