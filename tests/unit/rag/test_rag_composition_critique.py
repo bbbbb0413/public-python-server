@@ -6,6 +6,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 from redis.asyncio import Redis
 
 from ai_service.core.config import Settings
+from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.rag.application.critique_generator_service import CritiqueGeneratorService
 from ai_service.rag.rag_composition import build_rag_composition
 
@@ -73,6 +74,12 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
         mock_bookmark_repo = AsyncMock()
         mocks["BookmarkRepository"].return_value = mock_bookmark_repo
 
+        sentinel_llm_provider = MagicMock(name="raw_llm_provider")
+        mocks["build_llm_provider"].return_value = sentinel_llm_provider
+
+        sentinel_llm_gateway = MagicMock(spec=LlmGatewayService, name="llm_gateway_service")
+        mocks["LlmGatewayService"].return_value = sentinel_llm_gateway
+
         sentinel_critique_generator = MagicMock(spec=CritiqueGeneratorService)
         mocks["CritiqueGeneratorService"].return_value = sentinel_critique_generator
 
@@ -89,3 +96,9 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
         _, kwargs = mock_ask_use_case_cls.call_args
         assert kwargs.get("critique_generator") is sentinel_critique_generator
         assert composition.llm_cache is sentinel_llm_cache
+
+        # 보조 LLM 서비스 3종이 raw llm_provider가 아닌 LlmGatewayService를 주입받는지 검증
+        for service_name in ("HydeService", "QueryDecomposer", "ConversationalQueryRewriter"):
+            mock_cls = mocks[service_name]
+            mock_cls.assert_called_once_with(sentinel_llm_gateway)
+            assert mock_cls.call_args.args[0] is not sentinel_llm_provider

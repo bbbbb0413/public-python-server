@@ -104,8 +104,8 @@ async def build_rag_composition(
 
     reranker = HttpRerankerAdapter(settings.reranker_api_url, settings.reranker_api_key)
     rrf_fusion = RrfFusionService()
-    hyde_service = HydeService(llm_provider)
-    query_decomposer = QueryDecomposer(llm_provider)
+    hyde_service = HydeService(llm_gateway_service)
+    query_decomposer = QueryDecomposer(llm_gateway_service)
 
     hybrid_search = HybridSearchUseCase(
         embedding_provider,
@@ -146,7 +146,7 @@ async def build_rag_composition(
 
     rag_validator = RagContentValidator()
     secret_pii_scanner = SecretPiiScanner()
-    query_rewriter = ConversationalQueryRewriter(llm_provider)
+    query_rewriter = ConversationalQueryRewriter(llm_gateway_service)
 
     critique_generator = CritiqueGeneratorService(llm_gateway_service, settings)
     query_refiner = QueryRefinerService()

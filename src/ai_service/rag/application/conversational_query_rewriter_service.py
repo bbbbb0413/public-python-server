@@ -1,7 +1,13 @@
+import logging
 from typing import Any
 
-from ai_service.llm_gateway.schemas import LlmMessage
+from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
+from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 
+logger = logging.getLogger(__name__)
+
+QUERY_REWRITE_FEATURE = "rag-query-rewrite"
+DEFAULT_TENANT = "default"
 MAX_HISTORY_TURNS = 4
 
 FOLLOW_UP_INDICATORS = [
@@ -35,8 +41,8 @@ FOLLOW_UP_INDICATORS = [
 
 
 class ConversationalQueryRewriter:
-    def __init__(self, llm_provider: Any) -> None:
-        self._llm_provider = llm_provider
+    def __init__(self, llm_gateway: LlmGatewayService | Any) -> None:
+        self._llm_gateway = llm_gateway
 
     def is_follow_up(self, question: str, history: list[dict[str, str]]) -> bool:
         if not history:
@@ -44,7 +50,15 @@ class ConversationalQueryRewriter:
         lower = question.lower()
         return any(indicator in lower for indicator in FOLLOW_UP_INDICATORS)
 
-    async def rewrite(self, question: str, history: list[dict[str, str]]) -> str:
+    async def rewrite(
+        self,
+        question: str,
+        history: list[dict[str, str]],
+        tenant: str | None = None,
+    ) -> str:
+        if not question.strip() or not history:
+            return question
+
         history_text = "\n".join(
             f"{'사용자' if turn['role'] == 'user' else '어시스턴트'}: {turn['content']}"
             for turn in history[-MAX_HISTORY_TURNS:]
@@ -62,6 +76,35 @@ class ConversationalQueryRewriter:
             )
         ]
 
-        tokens = [token async for token in self._llm_provider.stream(messages)]
+        command = GatewayCallCommand(
+            messages=messages,
+            feature=QUERY_REWRITE_FEATURE,
+            tenant=tenant or DEFAULT_TENANT,
+        )
+
+        try:
+            tokens = [token async for token in self._llm_gateway.stream(command)]
+        except Exception:
+            logger.warning(
+                "대화 맥락 질문 재작성에 실패하여 원문 질문으로 폴백합니다.",
+                exc_info=True,
+            )
+            return question
+
         rewritten = "".join(tokens).strip()
-        return rewritten or question
+        if not rewritten:
+            logger.warning(
+                "대화 맥락 질문 재작성 응답이 비어 있어 원문 질문으로 폴백합니다."
+            )
+            return question
+
+        return rewritten
+
+
+__all__ = [
+    "ConversationalQueryRewriter",
+    "DEFAULT_TENANT",
+    "FOLLOW_UP_INDICATORS",
+    "MAX_HISTORY_TURNS",
+    "QUERY_REWRITE_FEATURE",
+]
