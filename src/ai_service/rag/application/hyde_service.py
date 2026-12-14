@@ -1,8 +1,14 @@
+import logging
 import re
 from typing import Any
 
-from ai_service.llm_gateway.schemas import LlmMessage
+from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
+from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 
+logger = logging.getLogger(__name__)
+
+HYDE_FEATURE = "rag-hyde"
+DEFAULT_TENANT = "default"
 MIN_QUERY_WORDS = 3
 MAX_QUERY_WORDS = 10
 
@@ -10,8 +16,8 @@ _WHITESPACE_PATTERN = re.compile(r"\s+")
 
 
 class HydeService:
-    def __init__(self, llm_provider: Any) -> None:
-        self._llm_provider = llm_provider
+    def __init__(self, llm_gateway: LlmGatewayService | Any) -> None:
+        self._llm_gateway = llm_gateway
 
     def _get_word_count(self, text: str) -> int:
         space_words = _WHITESPACE_PATTERN.split(text.strip())
@@ -26,12 +32,27 @@ class HydeService:
         word_count = self._get_word_count(trimmed)
         return MIN_QUERY_WORDS <= word_count <= MAX_QUERY_WORDS
 
-    async def generate_hypothetical_document(self, question: str) -> str | None:
+    async def generate_hypothetical_document(
+        self, question: str, tenant: str | None = None
+    ) -> str | None:
         if not self.should_apply(question):
             return None
-        return await self.generate_hypothetical(question)
+        try:
+            hypothetical = await self.generate_hypothetical(question, tenant=tenant)
+        except Exception:
+            logger.warning(
+                "HyDE 가설 문서 생성에 실패하여 기본 검색으로 폴백합니다.",
+                exc_info=True,
+            )
+            return None
 
-    async def generate_hypothetical(self, question: str) -> str:
+        if not hypothetical:
+            logger.warning("HyDE 가설 문서 응답이 비어 있어 기본 검색으로 폴백합니다.")
+            return None
+
+        return hypothetical
+
+    async def generate_hypothetical(self, question: str, tenant: str | None = None) -> str:
         messages = [
             LlmMessage(
                 role="system",
@@ -43,8 +64,19 @@ class HydeService:
             LlmMessage(role="user", content=question),
         ]
 
-        tokens = [token async for token in self._llm_provider.stream(messages)]
-        return "".join(tokens)
+        command = GatewayCallCommand(
+            messages=messages,
+            feature=HYDE_FEATURE,
+            tenant=tenant or DEFAULT_TENANT,
+        )
+        tokens = [token async for token in self._llm_gateway.stream(command)]
+        return "".join(tokens).strip()
 
 
-__all__ = ["HydeService", "MAX_QUERY_WORDS", "MIN_QUERY_WORDS"]
+__all__ = [
+    "DEFAULT_TENANT",
+    "HYDE_FEATURE",
+    "HydeService",
+    "MAX_QUERY_WORDS",
+    "MIN_QUERY_WORDS",
+]

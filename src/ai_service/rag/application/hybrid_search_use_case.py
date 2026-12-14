@@ -1,4 +1,5 @@
 import asyncio
+import logging
 from dataclasses import dataclass
 from typing import Any
 
@@ -9,10 +10,20 @@ from ai_service.rag.application.hyde_service import HydeService
 from ai_service.rag.application.query_decomposer_service import QueryDecomposer
 from ai_service.rag.application.rrf_fusion_service import RrfFusionService
 
+logger = logging.getLogger(__name__)
+
 DEFAULT_CANDIDATE_K = 40
 DEFAULT_RERANKER_TOP_N = 12
 DEFAULT_RRF_K = 60
 HYDE_SIMILARITY_THRESHOLD = 0.5
+
+
+async def _noop_hyde() -> str | None:
+    return None
+
+
+async def _noop_decompose() -> list[str]:
+    return []
 
 
 @dataclass(frozen=True)
@@ -56,25 +67,67 @@ class HybridSearchUseCase:
         embedding_task: asyncio.Task[list[list[float]]] = asyncio.ensure_future(
             self._embedding_provider.embed([command.query])
         )
-        hyde_task: asyncio.Task[str | None] | None = (
-            asyncio.ensure_future(self._hyde_service.generate_hypothetical_document(command.query))
+        hyde_task: asyncio.Task[str | None] = asyncio.ensure_future(
+            self._hyde_service.generate_hypothetical_document(command.query)
             if command.use_hyde
-            else None
+            else _noop_hyde()
         )
-        decompose_task: asyncio.Task[list[str]] | None = (
-            asyncio.ensure_future(self._query_decomposer.decompose(command.query))
+        decompose_task: asyncio.Task[list[str]] = asyncio.ensure_future(
+            self._query_decomposer.decompose(command.query)
             if should_decompose
-            else None
+            else _noop_decompose()
         )
 
-        query_embedding: list[float] = (await embedding_task)[0]
-        hypothetical_doc: str | None = await hyde_task if hyde_task is not None else None
-        sub_queries: list[str] = await decompose_task if decompose_task is not None else []
+        embedding_result, hyde_result, decompose_result = await asyncio.gather(
+            embedding_task,
+            hyde_task,
+            decompose_task,
+            return_exceptions=True,
+        )
+
+        if isinstance(embedding_result, BaseException):
+            raise embedding_result
+        query_embedding: list[float] = embedding_result[0]
+
+        hypothetical_doc: str | None
+        if isinstance(hyde_result, BaseException):
+            if not isinstance(hyde_result, Exception):
+                raise hyde_result
+            logger.warning(
+                "HyDE 가설 문서 생성 태스크가 실패하여 기본 검색으로 폴백합니다.",
+                exc_info=(type(hyde_result), hyde_result, hyde_result.__traceback__),
+            )
+            hypothetical_doc = None
+        else:
+            hypothetical_doc = hyde_result
+
+        sub_queries: list[str]
+        if isinstance(decompose_result, BaseException):
+            if not isinstance(decompose_result, Exception):
+                raise decompose_result
+            logger.warning(
+                "쿼리 분해 태스크가 실패하여 단일 원문 검색으로 폴백합니다.",
+                exc_info=(
+                    type(decompose_result),
+                    decompose_result,
+                    decompose_result.__traceback__,
+                ),
+            )
+            sub_queries = []
+        else:
+            sub_queries = decompose_result
 
         hyde_embedding: list[float] | None = None
-        if hypothetical_doc is not None:
-            hyde_embeddings = await self._embedding_provider.embed([hypothetical_doc])
-            hyde_embedding = hyde_embeddings[0]
+        trimmed_hypothetical = hypothetical_doc.strip() if hypothetical_doc is not None else ""
+        if trimmed_hypothetical:
+            try:
+                hyde_embeddings = await self._embedding_provider.embed([trimmed_hypothetical])
+                hyde_embedding = hyde_embeddings[0]
+            except Exception:
+                logger.warning(
+                    "HyDE 가설 문서 임베딩 생성에 실패하여 HyDE 벡터 검색을 생략합니다.",
+                    exc_info=True,
+                )
 
         # Step 2: 멀티 쿼리 병렬 검색 (Vector + Lexical)
         search_coros: list[Any] = [
@@ -89,8 +142,16 @@ class HybridSearchUseCase:
                 )
             )
 
+        normalized_query = command.query.strip()
+        seen_sub_queries: set[str] = {normalized_query}
         for sub_q in sub_queries:
-            search_coros.append(self._lexical_search.search_by_text(sub_q, self._candidate_k))
+            cleaned_sub_q = sub_q.strip()
+            if not cleaned_sub_q or cleaned_sub_q in seen_sub_queries:
+                continue
+            seen_sub_queries.add(cleaned_sub_q)
+            search_coros.append(
+                self._lexical_search.search_by_text(cleaned_sub_q, self._candidate_k)
+            )
 
         raw_results = await asyncio.gather(*search_coros)
         search_lists: list[list[SimilaritySearchResult]] = [r for r in raw_results if r]
