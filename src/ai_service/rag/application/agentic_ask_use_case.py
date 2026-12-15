@@ -36,6 +36,7 @@ RAG_SECURITY_POLICY_CLAUSE = (
 )
 APPROX_CHARS_PER_TOKEN = 4
 MAX_SNIPPET_LENGTH = 300
+MAX_PREVIOUS_ANSWER_CHARS = 4000
 
 
 class AgenticAskUseCase:
@@ -91,6 +92,8 @@ class AgenticAskUseCase:
         last_confidence = 0.0
         last_missing: list[str] = []
         accumulated_sources: dict[tuple[str, int], dict[str, Any]] = {}
+        accumulated_chunks: dict[tuple[str, int], SimilaritySearchResult] = {}
+        iteration_answers: list[str] = []
         refined_queries: list[str] = []
         next_query_display: str | None = (
             search_question if search_question != command.question else None
@@ -124,12 +127,20 @@ class AgenticAskUseCase:
                         "snippet": self._format_snippet(c.text),
                         "score": c.score,
                     }
+                    accumulated_chunks[key] = c
                     sources_updated = True
                 elif c.score > accumulated_sources[key]["score"]:
                     accumulated_sources[key]["score"] = c.score
                     accumulated_sources[key]["snippet"] = self._format_snippet(c.text)
                     accumulated_sources[key]["fileName"] = c.metadata.file_name
+                    accumulated_chunks[key] = c
                     sources_updated = True
+
+            accumulated_chunk_list = sorted(
+                accumulated_chunks.values(),
+                key=lambda c: c.score,
+                reverse=True,
+            )
 
             if sources_updated:
                 sources = list(accumulated_sources.values())
@@ -139,14 +150,18 @@ class AgenticAskUseCase:
                 callback, iteration, "generating", last_confidence, last_missing
             )
 
-            if iteration > 1:
-                yield "\n\n"
-
+            previous_answer = "\n\n".join(iteration_answers)
             messages = await self._build_messages(
-                command.question, chunks, command.user_id, conversation_history
+                command.question,
+                accumulated_chunk_list,
+                command.user_id,
+                conversation_history,
+                previous_answer=previous_answer if iteration > 1 and previous_answer else None,
+                missing_items=last_missing if iteration > 1 and previous_answer else None,
             )
             collected: list[str] = []
             budget_exhausted = False
+            needs_separator = bool(iteration_answers)
 
             async def _stream_with_budget(
                 msgs: list[LlmMessage] = messages,
@@ -167,7 +182,12 @@ class AgenticAskUseCase:
 
             async for token in filter_token_stream(_stream_with_budget()):
                 masked_token = self._secret_pii_scanner.mask(token)
-                collected.append(token)
+                if not masked_token:
+                    continue
+                if needs_separator:
+                    yield "\n\n"
+                    needs_separator = False
+                collected.append(masked_token)
                 yield masked_token
 
                 current_tokens = -(-len("".join(collected)) // APPROX_CHARS_PER_TOKEN)
@@ -176,8 +196,8 @@ class AgenticAskUseCase:
                     budget_exhausted = True
                     break
 
-            raw = "".join(collected)
-            tokens_used += -(-len(raw) // APPROX_CHARS_PER_TOKEN)
+            masked_raw = "".join(collected)
+            tokens_used += -(-len(masked_raw) // APPROX_CHARS_PER_TOKEN)
 
             elapsed_ms = (time.monotonic() - start_time) * 1000
             if budget_exhausted or command.budget.is_resource_exhausted(tokens_used, elapsed_ms):
@@ -200,13 +220,17 @@ class AgenticAskUseCase:
                 )
                 return
 
+            if masked_raw:
+                iteration_answers.append(masked_raw)
+            cumulative_answer = "\n\n".join(iteration_answers)
+
             await self._emit_progress(
                 callback, iteration, "critiquing", last_confidence, last_missing
             )
 
             try:
                 critique = await self._critique_generator.generate(
-                    search_question, raw, chunks, tenant
+                    search_question, cumulative_answer, accumulated_chunk_list, tenant
                 )
             except Exception:
                 logger.warning(
@@ -300,6 +324,8 @@ class AgenticAskUseCase:
         chunks: list[SimilaritySearchResult],
         user_id: str | None,
         history: list[dict[str, str]] | None,
+        previous_answer: str | None = None,
+        missing_items: list[str] | None = None,
     ) -> list[LlmMessage]:
         safe_chunks = self._rag_validator.sanitize(chunks)
 
@@ -319,10 +345,11 @@ class AgenticAskUseCase:
         current_date = datetime.now(UTC).strftime("%Y. %m. %d.")
 
         prompt_template = await self._get_active_prompt.execute(RAG_PROMPT_NAME, user_id)
-        system_content = (
-            prompt_template.render({"context": context, "currentDate": current_date})
-            + RAG_SECURITY_POLICY_CLAUSE
+        rendered_prompt = prompt_template.render(
+            {"context": context, "currentDate": current_date}
         )
+        continuation_section = self._build_continuation_section(previous_answer, missing_items)
+        system_content = rendered_prompt + continuation_section + RAG_SECURITY_POLICY_CLAUSE
 
         messages = [LlmMessage(role="system", content=system_content)]
         for turn in history or []:
@@ -330,6 +357,38 @@ class AgenticAskUseCase:
         messages.append(LlmMessage(role="user", content=question))
 
         return messages
+
+    @staticmethod
+    def _truncate_previous_answer(text: str) -> str:
+        if len(text) <= MAX_PREVIOUS_ANSWER_CHARS:
+            return text
+        if MAX_PREVIOUS_ANSWER_CHARS <= 3:
+            return text[:MAX_PREVIOUS_ANSWER_CHARS]
+        return f"{text[: MAX_PREVIOUS_ANSWER_CHARS - 3]}..."
+
+    @classmethod
+    def _build_continuation_section(
+        cls,
+        previous_answer: str | None,
+        missing_items: list[str] | None,
+    ) -> str:
+        if not previous_answer or not previous_answer.strip():
+            return ""
+
+        truncated_previous = cls._truncate_previous_answer(previous_answer)
+        lines = [
+            "\n\n[이전 답변 보완 지시]",
+            "아래 내용은 이미 사용자에게 전달된 이전 답변입니다. "
+            "이미 전달된 내용을 중복하거나 모순되게 반복하지 말고, "
+            "새로 확보된 근거를 바탕으로 부족한 부분만 자연스럽게 이어서 보완 작성하세요.",
+            f"이전 답변:\n{truncated_previous}",
+        ]
+        cleaned_missing = [item.strip() for item in (missing_items or []) if item and item.strip()]
+        if cleaned_missing:
+            missing_list = "\n".join(f"- {item}" for item in cleaned_missing)
+            lines.append(f"보완이 필요한 누락 항목:\n{missing_list}")
+
+        return "\n".join(lines)
 
     def _format_snippet(self, text: str) -> str:
         masked = self._secret_pii_scanner.mask(text)
