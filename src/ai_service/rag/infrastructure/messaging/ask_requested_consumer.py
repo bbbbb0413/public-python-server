@@ -120,6 +120,11 @@ class AskRequestedConsumer:
         last_refined_queries: list[str] | None = None
         is_budget_exhausted: bool = False
         last_rewritten_query: str | None = None
+        eval_contexts: list[str] | None = None
+
+        def on_contexts(contexts: list[str]) -> None:
+            nonlocal eval_contexts
+            eval_contexts = list(contexts)
 
         if complexity == "complex":
             last_refined_queries = []
@@ -166,6 +171,7 @@ class AskRequestedConsumer:
                     use_hyde=use_hyde,
                     on_progress=on_progress,
                     session_id=session.get_session_id() if session else None,
+                    on_contexts=on_contexts,
                 )
             )
         else:
@@ -186,6 +192,7 @@ class AskRequestedConsumer:
                     conversation_history=message.conversation_history,
                     session_id=session.get_session_id() if session else None,
                     on_progress=on_simple_progress,
+                    on_contexts=on_contexts,
                 )
             )
 
@@ -283,11 +290,15 @@ class AskRequestedConsumer:
 
         if not was_cancelled and collected and composition.ragas_eval_service is not None:
             try:
-                context_texts = [
-                    s["snippet"]
-                    for s in (sources or [])
-                    if isinstance(s, dict) and s.get("snippet")
-                ]
+                context_texts = (
+                    eval_contexts
+                    if eval_contexts is not None
+                    else [
+                        s["snippet"]
+                        for s in (sources or [])
+                        if isinstance(s, dict) and s.get("snippet")
+                    ]
+                )
                 full_response = "".join(collected)
                 await composition.ragas_eval_service.evaluate(
                     RagasEvalPayload(

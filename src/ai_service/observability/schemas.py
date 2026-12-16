@@ -3,6 +3,10 @@ from datetime import datetime
 
 from pydantic import BaseModel, ConfigDict, Field
 
+EVAL_MODE_LLM = "llm"
+EVAL_MODE_HEURISTIC = "heuristic"
+EVAL_MODE_UNKNOWN = "unknown"
+
 
 @dataclass(frozen=True)
 class RagasEvalPayload:
@@ -22,6 +26,7 @@ class RagasEvaluation:
     sampled_at: datetime
     answer: str = ""
     contexts: list[str] = field(default_factory=list)
+    eval_mode: str = EVAL_MODE_HEURISTIC
 
 
 @dataclass(frozen=True)
@@ -42,6 +47,7 @@ class RagasEvaluationOut(BaseModel):
     sampled_at: datetime = Field(alias="sampledAt")
     answer: str = Field(default="")
     contexts: list[str] = Field(default_factory=list)
+    eval_mode: str = Field(default=EVAL_MODE_HEURISTIC, alias="evalMode")
 
     @classmethod
     def from_domain(cls, evaluation: RagasEvaluation) -> "RagasEvaluationOut":
@@ -54,6 +60,7 @@ class RagasEvaluationOut(BaseModel):
             sampledAt=evaluation.sampled_at,
             answer=evaluation.answer,
             contexts=list(evaluation.contexts),
+            evalMode=evaluation.eval_mode,
         )
 
 
@@ -62,6 +69,9 @@ class RagasEvaluationListOut(BaseModel):
 
 
 __all__ = [
+    "EVAL_MODE_HEURISTIC",
+    "EVAL_MODE_LLM",
+    "EVAL_MODE_UNKNOWN",
     "RagasEvalPayload",
     "RagasEvaluation",
     "RagasEvaluationListOut",

@@ -305,3 +305,220 @@ async def test_ask_requested_consumer_publishes_done_before_eval_finishes() -> N
         # 테스트 정리: evaluate를 진행시켜 process_task가 정상 종료되도록 함
         finish_eval.set()
         await process_task
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_prefers_on_contexts_over_truncated_snippet() -> None:
+    ragas_mock = MagicMock(spec=RagasEvalService)
+    ragas_mock.evaluate = AsyncMock()
+
+    composition, ask_mock = _make_composition(ragas_eval_service=ragas_mock)
+    full_parent_context = ("전체 부모 컨텍스트 본문 " * 30) + "300자 이후 핵심 사실"
+    assert len(full_parent_context) > 300
+
+    async def fake_ask_stream(command: Any) -> AsyncIterator[str]:
+        assert command.on_contexts is not None
+        res = command.on_contexts([full_parent_context])
+        if asyncio.iscoroutine(res):
+            await res
+        sources = [
+            {
+                "documentId": "doc-1",
+                "snippet": full_parent_context[:300] + "...",
+                "score": 0.9,
+            }
+        ]
+        yield f"__SOURCES:{json.dumps(sources)}"
+        yield "300자 이후 핵심 사실에 기반한 답변입니다."
+
+    ask_mock.execute.side_effect = fake_ask_stream
+
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(job_id="job-full-ctx", user_id="user-1", question="핵심 사실은?")
+    )
+
+    ragas_mock.evaluate.assert_awaited_once()
+    payload: RagasEvalPayload = ragas_mock.evaluate.await_args[0][0]
+    assert payload.contexts == [full_parent_context]
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_preserves_empty_eval_contexts_without_fallback() -> None:
+    ragas_mock = MagicMock(spec=RagasEvalService)
+    ragas_mock.evaluate = AsyncMock()
+
+    composition, ask_mock = _make_composition(ragas_eval_service=ragas_mock)
+
+    async def fake_ask_stream(command: Any) -> AsyncIterator[str]:
+        assert command.on_contexts is not None
+        res = command.on_contexts([])
+        if asyncio.iscoroutine(res):
+            await res
+        yield "검색 결과가 없습니다."
+
+    ask_mock.execute.side_effect = fake_ask_stream
+
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(job_id="job-empty-ctx", user_id="user-1", question="없는 질문")
+    )
+
+    ragas_mock.evaluate.assert_awaited_once()
+    payload: RagasEvalPayload = ragas_mock.evaluate.await_args[0][0]
+    assert payload.contexts == []
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_collects_latest_on_contexts_in_agentic_path() -> None:
+    ragas_mock = MagicMock(spec=RagasEvalService)
+    ragas_mock.evaluate = AsyncMock()
+
+    composition, _ = _make_composition(ragas_eval_service=ragas_mock)
+    composition.query_complexity_router.route.return_value = "complex"
+
+    async def fake_agentic_stream(command: Any) -> AsyncIterator[str]:
+        assert command.on_contexts is not None
+        command.on_contexts(["1회차 원문 컨텍스트"])
+        sources_1 = [{"documentId": "d1", "snippet": "1회차 스니펫", "score": 0.8}]
+        yield f"__SOURCES:{json.dumps(sources_1)}"
+        yield "1회차 답변"
+        command.on_contexts(["2회차 고득점 원문 컨텍스트", "1회차 원문 컨텍스트"])
+        sources_2 = [{"documentId": "d2", "snippet": "2회차 스니펫", "score": 0.95}]
+        yield f"__SOURCES:{json.dumps(sources_2)}"
+        yield " 보완 답변"
+
+    composition.agentic_ask_use_case.execute.side_effect = fake_agentic_stream
+
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(job_id="job-agentic-ctx", user_id="user-1", question="복합 비교 질문")
+    )
+
+    ragas_mock.evaluate.assert_awaited_once()
+    payload: RagasEvalPayload = ragas_mock.evaluate.await_args[0][0]
+    assert payload.contexts == ["2회차 고득점 원문 컨텍스트", "1회차 원문 컨텍스트"]
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_real_ask_use_case_passes_masked_full_parent_text() -> None:
+    from ai_service.core.config import Settings
+    from ai_service.knowledge.schemas import SimilaritySearchResult, VectorDocumentMetadata
+    from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
+    from ai_service.prompt.schemas import PromptTemplate
+    from ai_service.prompt.service import PromptService
+    from ai_service.rag.application.conversational_query_rewriter_service import (
+        ConversationalQueryRewriter,
+    )
+    from ai_service.rag.application.hybrid_search_use_case import (
+        HybridSearchResult,
+        HybridSearchUseCase,
+    )
+
+    parent_text = ("환불 규정 전문 내용입니다. " * 35) + "담당자 010-1234-5678 문의 바랍니다."
+    assert len(parent_text) >= 500
+    chunks = [
+        SimilaritySearchResult(
+            text="짧은 자식 스니펫 1",
+            score=0.95,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-1",
+                file_name="policy.pdf",
+                chunk_index=0,
+                parent_chunk_id="parent-1",
+                parent_text=parent_text,
+            ),
+        ),
+        SimilaritySearchResult(
+            text="짧은 자식 스니펫 2",
+            score=0.90,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-1",
+                file_name="policy.pdf",
+                chunk_index=1,
+                parent_chunk_id="parent-1",
+                parent_text=parent_text,
+            ),
+        ),
+    ]
+
+    llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    async def fake_stream(_cmd: Any) -> AsyncIterator[str]:
+        yield "환불은 7일 이내 가능합니다."
+
+    llm_gateway.stream.side_effect = fake_stream
+
+    hybrid_search = AsyncMock(spec=HybridSearchUseCase)
+    hybrid_search.execute.return_value = HybridSearchResult(chunks=chunks, query_embedding=[0.1])
+
+    prompt_service = AsyncMock(spec=PromptService)
+    prompt_service.execute.return_value = PromptTemplate.create(
+        "rag-qa-system", "Context: {{context}}\nDate: {{currentDate}}", ["context", "currentDate"]
+    )
+
+    llm_cache = AsyncMock()
+    llm_cache.get.return_value = None
+    semantic_cache = AsyncMock()
+    semantic_cache.find_similar.return_value = None
+
+    session_repo = MagicMock(spec=ConversationSessionRepository)
+    session_repo.find_by_id = AsyncMock(return_value=None)
+    session_repo.persist = AsyncMock(return_value=None)
+    session_repo.update = AsyncMock(return_value=None)
+
+    query_rewriter = AsyncMock(spec=ConversationalQueryRewriter)
+    query_rewriter.is_follow_up.return_value = False
+
+    real_ask_use_case = AskUseCase(
+        llm_gateway=llm_gateway,
+        hybrid_search=hybrid_search,
+        get_active_prompt=prompt_service,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+        settings=Settings(semantic_cache_enabled=False),
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=session_repo,
+        query_rewriter=query_rewriter,
+    )
+
+    ragas_mock = MagicMock(spec=RagasEvalService)
+    ragas_mock.evaluate = AsyncMock()
+
+    composition, _ = _make_composition(ragas_eval_service=ragas_mock)
+    composition.ask_use_case = real_ask_use_case
+
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(job_id="job-e2e-parent", user_id="user-1", question="환불 규정은?")
+    )
+
+    ragas_mock.evaluate.assert_awaited_once()
+    payload: RagasEvalPayload = ragas_mock.evaluate.await_args[0][0]
+    assert len(payload.contexts) == 1
+    assert len(payload.contexts[0]) >= 500
+    assert "010-1234-5678" not in payload.contexts[0]
+    assert "[REDACTED_KR_PHONE]" in payload.contexts[0]
+
+    # SSE sources 이벤트는 기존과 동일하게 발행됨
+    sources_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "sources"
+    ]
+    assert len(sources_calls) == 1

@@ -184,7 +184,7 @@ async def build_rag_composition(
     )
 
     ragas_repo = RagasEvaluationRepository(mongo_db)
-    ragas_eval_service = RagasEvalService(ragas_repo, settings)
+    ragas_eval_service = RagasEvalService(ragas_repo, settings, llm_gateway=llm_gateway_service)
 
     return RagComposition(
         ask_use_case=ask_use_case,

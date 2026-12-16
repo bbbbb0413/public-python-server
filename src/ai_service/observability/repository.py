@@ -2,7 +2,7 @@ from typing import Any
 
 from motor.motor_asyncio import AsyncIOMotorDatabase
 
-from ai_service.observability.schemas import RagasEvaluation
+from ai_service.observability.schemas import EVAL_MODE_UNKNOWN, RagasEvaluation
 
 COLLECTION_NAME = "ragas_evaluations"
 
@@ -22,6 +22,7 @@ class RagasEvaluationRepository:
                 "sampledAt": evaluation.sampled_at,
                 "answer": evaluation.answer,
                 "contexts": evaluation.contexts,
+                "evalMode": evaluation.eval_mode,
             }
         )
 
@@ -38,6 +39,7 @@ class RagasEvaluationRepository:
                 sampled_at=r["sampledAt"],
                 answer=r.get("answer") or "",
                 contexts=r.get("contexts") or [],
+                eval_mode=r.get("evalMode") or EVAL_MODE_UNKNOWN,
             )
             for r in records
         ]

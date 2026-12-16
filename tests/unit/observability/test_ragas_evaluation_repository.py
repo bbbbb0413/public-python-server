@@ -4,7 +4,12 @@ from unittest.mock import AsyncMock, MagicMock
 import pytest
 
 from ai_service.observability.repository import RagasEvaluationRepository
-from ai_service.observability.schemas import RagasEvaluation
+from ai_service.observability.schemas import (
+    EVAL_MODE_HEURISTIC,
+    EVAL_MODE_LLM,
+    EVAL_MODE_UNKNOWN,
+    RagasEvaluation,
+)
 
 
 def _make_repo() -> tuple[RagasEvaluationRepository, MagicMock]:
@@ -42,8 +47,32 @@ async def test_persist_stores_answer_and_contexts() -> None:
             "sampledAt": datetime(2026, 1, 1, tzinfo=UTC),
             "answer": "답변 내용입니다.",
             "contexts": ["근거 컨텍스트 1", "근거 컨텍스트 2"],
+            "evalMode": EVAL_MODE_HEURISTIC,
         }
     )
+
+
+@pytest.mark.asyncio
+async def test_persist_stores_explicit_eval_mode_llm() -> None:
+    repo, collection = _make_repo()
+    collection.insert_one = AsyncMock()
+
+    eval_item = RagasEvaluation(
+        trace_id="trace-llm",
+        question="LLM 평가 질문",
+        faithfulness=0.92,
+        answer_relevancy=0.88,
+        context_precision=0.81,
+        sampled_at=datetime(2026, 1, 2, tzinfo=UTC),
+        answer="답변",
+        contexts=["컨텍스트"],
+        eval_mode=EVAL_MODE_LLM,
+    )
+
+    await repo.persist(eval_item)
+
+    inserted = collection.insert_one.await_args.args[0]
+    assert inserted["evalMode"] == EVAL_MODE_LLM
 
 
 @pytest.mark.asyncio
@@ -64,6 +93,7 @@ async def test_find_recent_restores_answer_and_contexts() -> None:
                 "sampledAt": datetime(2026, 1, 2, tzinfo=UTC),
                 "answer": "생성된 답변",
                 "contexts": ["컨텍스트 A"],
+                "evalMode": "llm",
             }
         ]
     )
@@ -73,6 +103,7 @@ async def test_find_recent_restores_answer_and_contexts() -> None:
     assert len(results) == 1
     assert results[0].answer == "생성된 답변"
     assert results[0].contexts == ["컨텍스트 A"]
+    assert results[0].eval_mode == EVAL_MODE_LLM
 
 
 @pytest.mark.asyncio
@@ -91,7 +122,7 @@ async def test_find_recent_fallbacks_for_legacy_documents_without_answer_or_cont
                 "answerRelevancy": 0.5,
                 "contextPrecision": 0.5,
                 "sampledAt": datetime(2026, 1, 1, tzinfo=UTC),
-                # answer, contexts 키 부재
+                # answer, contexts, evalMode 키 부재
             }
         ]
     )
@@ -102,6 +133,7 @@ async def test_find_recent_fallbacks_for_legacy_documents_without_answer_or_cont
     assert results[0].trace_id == "legacy-t1"
     assert results[0].answer == ""
     assert results[0].contexts == []
+    assert results[0].eval_mode == EVAL_MODE_UNKNOWN
 
 
 @pytest.mark.asyncio
@@ -122,14 +154,29 @@ async def test_find_recent_fallbacks_for_legacy_documents_with_null_answer_or_co
                 "sampledAt": datetime(2026, 1, 1, tzinfo=UTC),
                 "answer": None,
                 "contexts": None,
-            }
+                "evalMode": None,
+            },
+            {
+                "traceId": "empty-eval-mode",
+                "question": "빈 문자열 evalMode 질문",
+                "faithfulness": 0.5,
+                "answerRelevancy": 0.5,
+                "contextPrecision": 0.5,
+                "sampledAt": datetime(2026, 1, 1, tzinfo=UTC),
+                "answer": "답변",
+                "contexts": ["컨텍스트"],
+                "evalMode": "",
+            },
         ]
     )
 
     results = await repo.find_recent(10)
 
-    assert len(results) == 1
+    assert len(results) == 2
     assert results[0].trace_id == "null-t1"
     assert results[0].answer == ""
     assert results[0].contexts == []
+    assert results[0].eval_mode == EVAL_MODE_UNKNOWN
+    assert results[1].trace_id == "empty-eval-mode"
+    assert results[1].eval_mode == EVAL_MODE_UNKNOWN
 

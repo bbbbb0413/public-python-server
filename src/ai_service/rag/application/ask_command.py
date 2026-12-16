@@ -1,6 +1,9 @@
 from dataclasses import dataclass
 
-from ai_service.rag.application.command.agentic_ask_command import ProgressCallback
+from ai_service.rag.application.command.agentic_ask_command import (
+    ContextsCallback,
+    ProgressCallback,
+)
 
 
 @dataclass(frozen=True)
@@ -13,3 +16,4 @@ class AskCommand:
     conversation_history: list[dict[str, str]] | None = None
     session_id: str | None = None
     on_progress: ProgressCallback | None = None
+    on_contexts: ContextsCallback | None = None

@@ -1407,3 +1407,264 @@ async def test_ask_use_case_isolates_on_progress_exception_and_completes_critiqu
     assert results[-1].startswith("__CONFIDENCE:")
     assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.91, "missing": []}
     assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_emits_full_deduped_masked_truncated_eval_contexts(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    parent_body = ("환불 정책 원문 본문 " * 30) + "문의처 010-1234-5678 이후 추가 설명"
+    assert len(parent_body) > 300
+    long_parent = "A" * 2000
+
+    chunks = [
+        SimilaritySearchResult(
+            text="짧은 자식 청크 1",
+            score=0.95,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-1",
+                file_name="policy.pdf",
+                chunk_index=0,
+                parent_chunk_id="parent-1",
+                parent_text=parent_body,
+            ),
+        ),
+        SimilaritySearchResult(
+            text="짧은 자식 청크 2 (동일 부모)",
+            score=0.90,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-1",
+                file_name="policy.pdf",
+                chunk_index=1,
+                parent_chunk_id="parent-1",
+                parent_text=parent_body,
+            ),
+        ),
+        SimilaritySearchResult(
+            text="긴 청크 자식",
+            score=0.85,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-2",
+                file_name="long.pdf",
+                chunk_index=0,
+                parent_chunk_id="parent-2",
+                parent_text=long_parent,
+            ),
+        ),
+    ]
+    # 최대 12개 청크 제한 검증을 위해 고유 부모 12개 추가 (총 고유 14개)
+    for idx in range(12):
+        chunks.append(
+            SimilaritySearchResult(
+                text=f"추가 청크 {idx}",
+                score=0.5 - idx * 0.01,
+                metadata=VectorDocumentMetadata(
+                    document_id=f"doc-extra-{idx}",
+                    file_name=f"extra-{idx}.pdf",
+                    chunk_index=0,
+                ),
+            )
+        )
+
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    emitted: list[list[str]] = []
+
+    async def on_contexts(contexts: list[str]) -> None:
+        emitted.append(contexts)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    command = AskCommand(question="환불 정책은?", on_contexts=on_contexts)
+    stream_items = [item async for item in use_case.execute(command)]
+
+    # 스트림 순서 불변: __SOURCES -> 토큰들 -> __CONFIDENCE
+    assert stream_items[0].startswith("__SOURCES:")
+    assert stream_items[-1].startswith("__CONFIDENCE:")
+    assert "".join(stream_items[1:-1]) == "테스트 답변입니다."
+
+    assert len(emitted) == 1
+    contexts = emitted[0]
+    assert len(contexts) == 12
+    assert len(contexts[0]) > 300
+    assert "010-1234-5678" not in contexts[0]
+    assert "[REDACTED_KR_PHONE]" in contexts[0]
+    assert "이후 추가 설명" in contexts[0]
+    # 중복된 parent-1은 1건만 포함되고, 두 번째 요소는 long_parent(1600자 상한 절단)
+    assert len(contexts[1]) == 1600
+    assert contexts[1].endswith("...")
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_emits_empty_contexts_when_no_chunks(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[], query_embedding=[0.1, 0.2]
+    )
+    emitted: list[list[str]] = []
+
+    def on_contexts(contexts: list[str]) -> None:
+        emitted.append(contexts)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    cmd = AskCommand(question="없는 내용", on_contexts=on_contexts)
+    _ = [item async for item in use_case.execute(cmd)]
+
+    assert emitted == [[]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_level", ["l1", "l2"])
+async def test_ask_use_case_emits_contexts_before_cache_hit_early_return(
+    cache_level: str,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    parent_text = "캐시 히트 경로에서도 전달되어야 하는 전체 부모 본문입니다." * 15
+    chunks = [
+        _make_chunk(
+            document_id="doc-cache",
+            chunk_index=0,
+            text="짧은 스니펫",
+            parent_text=parent_text,
+        )
+    ]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    if cache_level == "l1":
+        mock_llm_cache.get.return_value = "L1 캐시 응답"
+        cfg = Settings(semantic_cache_enabled=False)
+    else:
+        mock_llm_cache.get.return_value = None
+        mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+            answer="L2 캐시 응답", score=0.95
+        )
+        cfg = Settings(semantic_cache_enabled=True, semantic_cache_threshold=0.85)
+
+    emitted: list[list[str]] = []
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    items = [
+        item
+        async for item in use_case.execute(
+            AskCommand(question="캐시 질문", on_contexts=lambda ctx: emitted.append(ctx))
+        )
+    ]
+
+    assert any("캐시 응답" in item for item in items)
+    assert emitted == [[parent_text]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async_callback", [False, True])
+async def test_ask_use_case_isolates_on_contexts_exception(
+    is_async_callback: bool,
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    def failing_sync(_contexts: list[str]) -> None:
+        raise RuntimeError("sync contexts error")
+
+    async def failing_async(_contexts: list[str]) -> None:
+        raise RuntimeError("async contexts error")
+
+    callback = failing_async if is_async_callback else failing_sync
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    with caplog.at_level("WARNING"):
+        cmd = AskCommand(question="예외 테스트", on_contexts=callback)
+        results = [item async for item in use_case.execute(cmd)]
+
+    assert "".join(results[1:-1]) == "테스트 답변입니다."
+    assert any(record.levelname == "WARNING" for record in caplog.records)

@@ -1835,5 +1835,197 @@ async def test_agentic_ask_critique_exception_falls_back_safely_without_aborting
     assert "isBudgetExhausted" not in final_event
 
 
+@pytest.mark.asyncio
+async def test_agentic_ask_emits_updated_eval_contexts_across_iterations(
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    parent_1 = ("1회차 원문 본문 " * 40) + "연락처 010-9876-5432"
+    parent_2 = "2회차 고득점 원문 본문 " * 40
+    assert len(parent_1) > 300
+    assert len(parent_2) > 300
+
+    chunk_iter1_a = SimilaritySearchResult(
+        text="자식 1A",
+        score=0.75,
+        metadata=VectorDocumentMetadata(
+            document_id="doc-1",
+            file_name="doc1.pdf",
+            chunk_index=0,
+            parent_chunk_id="parent-1",
+            parent_text=parent_1,
+        ),
+    )
+    chunk_iter1_dup = SimilaritySearchResult(
+        text="자식 1B (동일 부모)",
+        score=0.70,
+        metadata=VectorDocumentMetadata(
+            document_id="doc-1",
+            file_name="doc1.pdf",
+            chunk_index=1,
+            parent_chunk_id="parent-1",
+            parent_text=parent_1,
+        ),
+    )
+    chunk_iter2 = SimilaritySearchResult(
+        text="자식 2",
+        score=0.95,
+        metadata=VectorDocumentMetadata(
+            document_id="doc-2",
+            file_name="doc2.pdf",
+            chunk_index=0,
+            parent_chunk_id="parent-2",
+            parent_text=parent_2,
+        ),
+    )
+
+    mock_hybrid_search.execute.side_effect = [
+        HybridSearchResult(chunks=[chunk_iter1_a, chunk_iter1_dup], query_embedding=[0.1, 0.2]),
+        HybridSearchResult(chunks=[chunk_iter2], query_embedding=[0.2, 0.3]),
+    ]
+    mock_critique_generator.generate.side_effect = [
+        Critique.of(answered=False, missing=["세부 기준"], next_query="세부 기준", confidence=0.4),
+        Critique.of(answered=True, missing=[], next_query="", confidence=0.92),
+    ]
+    mock_query_refiner.refine.return_value = "세부 기준"
+
+    emitted: list[list[str]] = []
+
+    async def on_contexts(contexts: list[str]) -> None:
+        emitted.append(contexts)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+    )
+
+    command = AgenticAskCommand(
+        question="다회차 컨텍스트 테스트",
+        budget=IterationBudget.of(max_iterations=2, token_budget=30000, timeout_ms=20000),
+        confidence_threshold=0.8,
+        on_contexts=on_contexts,
+    )
+    _ = [chunk async for chunk in use_case.execute(command)]
+
+    assert len(emitted) == 2
+    # 1회차: 동일 부모 중복 제거 + PII 마스킹
+    assert len(emitted[0]) == 1
+    assert "010-9876-5432" not in emitted[0][0]
+    assert "[REDACTED_KR_PHONE]" in emitted[0][0]
+    assert len(emitted[0][0]) > 300
+    # 2회차: score 내림차순 누적 (doc-2가 0.95로 먼저)
+    assert len(emitted[1]) == 2
+    assert emitted[1][0] == parent_2.strip()
+    assert "[REDACTED_KR_PHONE]" in emitted[1][1]
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_emits_empty_contexts_on_first_iteration_with_no_chunks(
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[], query_embedding=[0.1, 0.2]
+    )
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.9
+    )
+
+    emitted: list[list[str]] = []
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+    )
+
+    command = AgenticAskCommand(
+        question="청크 없음 테스트",
+        budget=IterationBudget.of(max_iterations=1, token_budget=30000, timeout_ms=20000),
+        on_contexts=lambda ctx: emitted.append(ctx),
+    )
+    _ = [chunk async for chunk in use_case.execute(command)]
+
+    assert emitted == [[]]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async_callback", [False, True])
+async def test_agentic_ask_isolates_on_contexts_exception(
+    is_async_callback: bool,
+    caplog: pytest.LogCaptureFixture,
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[
+            SimilaritySearchResult(
+                text="본문",
+                score=0.9,
+                metadata=VectorDocumentMetadata(
+                    document_id="doc-1", file_name="doc.pdf", chunk_index=0
+                ),
+            )
+        ],
+        query_embedding=[0.1, 0.2],
+    )
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.95
+    )
+
+    def failing_sync(_contexts: list[str]) -> None:
+        raise RuntimeError("sync error")
+
+    async def failing_async(_contexts: list[str]) -> None:
+        raise RuntimeError("async error")
+
+    callback = failing_async if is_async_callback else failing_sync
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+    )
+
+    command = AgenticAskCommand(
+        question="콜백 예외 테스트",
+        budget=IterationBudget.of(max_iterations=1, token_budget=30000, timeout_ms=20000),
+        on_contexts=callback,
+    )
+
+    with caplog.at_level("WARNING"):
+        stream_items = [chunk async for chunk in use_case.execute(command)]
+
+    assert any("테스트" in item for item in stream_items)
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
 
 
