@@ -5,6 +5,7 @@ from typing import Any
 from ai_service.rag.schemas import IterationBudget
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
+ContextsCallback = Callable[[list[str]], Awaitable[None] | None]
 
 
 @dataclass(frozen=True)
@@ -19,5 +20,6 @@ class AgenticAskCommand:
     use_hyde: bool = False
     on_progress: ProgressCallback | None = None
     session_id: str | None = None
+    on_contexts: ContextsCallback | None = None
 
 

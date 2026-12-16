@@ -12,6 +12,7 @@ from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 from ai_service.prompt.service import PromptService
 from ai_service.rag.application.command.agentic_ask_command import (
     AgenticAskCommand,
+    ContextsCallback,
     ProgressCallback,
 )
 from ai_service.rag.application.command.hybrid_search_command import HybridSearchCommand
@@ -37,6 +38,8 @@ RAG_SECURITY_POLICY_CLAUSE = (
 APPROX_CHARS_PER_TOKEN = 4
 MAX_SNIPPET_LENGTH = 300
 MAX_PREVIOUS_ANSWER_CHARS = 4000
+MAX_EVAL_CONTEXT_CHUNKS = 12
+MAX_EVAL_CONTEXT_CHARS = 1600
 
 
 class AgenticAskUseCase:
@@ -141,6 +144,12 @@ class AgenticAskUseCase:
                 key=lambda c: c.score,
                 reverse=True,
             )
+
+            if sources_updated or (iteration == 1 and not accumulated_chunk_list):
+                await self._emit_contexts(
+                    command.on_contexts,
+                    self._build_eval_contexts(accumulated_chunk_list),
+                )
 
             if sources_updated:
                 sources = list(accumulated_sources.values())
@@ -317,6 +326,43 @@ class AgenticAskUseCase:
                 await res
         except Exception:
             logger.warning("AgenticAskUseCase progress 발행 실패: %s", payload, exc_info=True)
+
+    def _build_eval_contexts(self, chunks: list[SimilaritySearchResult]) -> list[str]:
+        seen_parents: dict[str, SimilaritySearchResult] = {}
+        for chunk in chunks:
+            key = (
+                chunk.metadata.parent_chunk_id
+                or f"{chunk.metadata.document_id}:{chunk.metadata.chunk_index}"
+            )
+            if key not in seen_parents:
+                seen_parents[key] = chunk
+
+        contexts: list[str] = []
+        for chunk in seen_parents.values():
+            if len(contexts) >= MAX_EVAL_CONTEXT_CHUNKS:
+                break
+            raw = chunk.metadata.parent_text or chunk.text
+            masked = self._secret_pii_scanner.mask(raw).strip()
+            if not masked:
+                continue
+            if len(masked) > MAX_EVAL_CONTEXT_CHARS:
+                masked = f"{masked[: MAX_EVAL_CONTEXT_CHARS - 3]}..."
+            contexts.append(masked)
+        return contexts
+
+    @staticmethod
+    async def _emit_contexts(
+        callback: ContextsCallback | None,
+        contexts: list[str],
+    ) -> None:
+        if callback is None:
+            return
+        try:
+            res = callback(contexts)
+            if inspect.isawaitable(res):
+                await res
+        except Exception:
+            logger.warning("AgenticAskUseCase contexts 발행 실패", exc_info=True)
 
     async def _build_messages(
         self,

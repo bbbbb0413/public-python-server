@@ -102,3 +102,9 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
             mock_cls = mocks[service_name]
             mock_cls.assert_called_once_with(sentinel_llm_gateway)
             assert mock_cls.call_args.args[0] is not sentinel_llm_provider
+
+        # RagasEvalService가 공용 LlmGatewayService를 주입받는지 검증
+        mock_ragas_eval_cls = mocks["RagasEvalService"]
+        mock_ragas_eval_cls.assert_called_once()
+        _, ragas_kwargs = mock_ragas_eval_cls.call_args
+        assert ragas_kwargs.get("llm_gateway") is sentinel_llm_gateway
