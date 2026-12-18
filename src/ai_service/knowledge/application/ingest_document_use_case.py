@@ -107,13 +107,15 @@ class IngestDocumentUseCase:
         assert document_id is not None
         was_processed = document.status == "processed"
 
-        # 처리 성공/실패와 무관하게 사용자가 올린 원본은 그대로 보존한다
-        # (근거 확인 화면에서 "원문 보기"로 열람하거나, 나중에 재시도할 때 쓴다).
-        await self._document_repo.save_original_file(
-            document_id, command.content, command.file_name, command.mime_type
-        )
+        added_point_ids: list[str] = []
 
         try:
+            # 처리 성공/실패와 무관하게 사용자가 올린 원본은 그대로 보존한다
+            # (근거 확인 화면에서 "원문 보기"로 열람하거나, 나중에 재시도할 때 쓴다).
+            await self._document_repo.save_original_file(
+                document_id, command.content, command.file_name, command.mime_type
+            )
+
             if on_progress:
                 await on_progress("extract", 20)
             raw_text = self._extract_text(command.content, command.mime_type)
@@ -126,12 +128,17 @@ class IngestDocumentUseCase:
             )
 
             existing_point_ids = await self._vector_store.find_point_ids_by_document_id(document_id)
+            existing_point_id_set = set(existing_point_ids)
 
             if on_progress:
                 await on_progress("index", 90)
             await self._vector_store.upsert(vector_docs)
 
-            new_point_ids = {_to_point_id(d.id) for d in vector_docs}
+            ordered_new_point_ids = list(dict.fromkeys(_to_point_id(d.id) for d in vector_docs))
+            new_point_ids = set(ordered_new_point_ids)
+            added_point_ids = [
+                pid for pid in ordered_new_point_ids if pid not in existing_point_id_set
+            ]
             stale_ids = [pid for pid in existing_point_ids if pid not in new_point_ids]
             if stale_ids:
                 await self._vector_store.delete_points_by_ids(stale_ids)
@@ -140,12 +147,29 @@ class IngestDocumentUseCase:
             updated = await self._document_repo.update(processed)
         except Exception as exc:
             logger.exception("문서 수집 실패: %s", command.file_name)
+            if added_point_ids:
+                try:
+                    await self._vector_store.delete_points_by_ids(added_point_ids)
+                except Exception:
+                    logger.warning(
+                        "문서 수집 실패 후 신규 벡터 포인트 롤백 실패: document_id=%s, count=%d",
+                        document_id,
+                        len(added_point_ids),
+                        exc_info=True,
+                    )
             error_message = str(exc).strip() or "문서 인제스트 처리 중 오류가 발생했습니다."
             if was_processed:
                 failed = document.mark_reindex_failed(error_message)
             else:
                 failed = document.mark_failed(error_message)
-            await self._document_repo.update(failed)
+            try:
+                await self._document_repo.update(failed)
+            except Exception:
+                logger.warning(
+                    "문서 수집 실패 상태 갱신 실패: document_id=%s",
+                    document_id,
+                    exc_info=True,
+                )
             raise
 
         await self._invalidate_llm_cache(document_id)

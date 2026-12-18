@@ -1,3 +1,4 @@
+import hashlib
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
@@ -5,8 +6,30 @@ import pytest
 from pypdf.errors import PdfStreamError
 
 from ai_service.knowledge.application.ingest_document_use_case import IngestDocumentUseCase
+from ai_service.knowledge.repository import _to_point_id
 from ai_service.knowledge.schemas import Document, IngestDocumentCommand
 from ai_service.rag.schemas import GuardrailVerdict
+
+
+def _child_point_id(document_id: str, index: int) -> str:
+    return _to_point_id(hashlib.sha256(f"{document_id}:child:{index}".encode()).hexdigest())
+
+
+def _make_use_case(mock_dependencies: dict[str, MagicMock]) -> IngestDocumentUseCase:
+    return IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+    )
+
+
+def _multi_chunk_content(chunk_count: int) -> bytes:
+    return "\n\n".join(
+        [f"단락 {idx}의 본문 내용입니다. " * 25 for idx in range(1, chunk_count + 1)]
+    ).encode()
 
 
 @pytest.fixture
@@ -541,6 +564,327 @@ async def test_ingest_document_isolates_llm_cache_invalidation_error(
     mock_dependencies["doc_repo"].update.assert_awaited_once()
     llm_cache.invalidate_all.assert_awaited_once()
     assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_save_original_file_failure_marks_new_document_failed(mock_dependencies):
+    mock_dependencies["doc_repo"].save_original_file = AsyncMock(
+        side_effect=RuntimeError("disk full")
+    )
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="new.txt",
+        mime_type="text/plain",
+        content=b"hello",
+    )
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        await use_case.execute(command)
+
+    mock_dependencies["vector_store"].delete_points_by_ids.assert_not_called()
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    updated_doc = mock_dependencies["doc_repo"].update.await_args[0][0]
+    assert updated_doc.status == "failed"
+    assert updated_doc.chunk_count == 0
+    assert updated_doc.error_message == "disk full"
+
+
+@pytest.mark.asyncio
+async def test_save_original_file_failure_preserves_processed_document(mock_dependencies):
+    existing_doc = Document(
+        id="doc-processed-orig-fail",
+        file_name="old.txt",
+        mime_type="text/plain",
+        chunk_count=4,
+        status="processed",
+        created_at=datetime.now(UTC),
+    )
+    mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=existing_doc)
+    mock_dependencies["doc_repo"].save_original_file = AsyncMock(
+        side_effect=RuntimeError("disk full")
+    )
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        document_id="doc-processed-orig-fail",
+        file_name="old.txt",
+        mime_type="text/plain",
+        content=b"updated",
+    )
+
+    with pytest.raises(RuntimeError, match="disk full"):
+        await use_case.execute(command)
+
+    mock_dependencies["vector_store"].delete_points_by_ids.assert_not_called()
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    updated_doc = mock_dependencies["doc_repo"].update.await_args[0][0]
+    assert updated_doc.status == "processed"
+    assert updated_doc.chunk_count == 4
+    assert updated_doc.error_message == "disk full"
+
+
+@pytest.mark.asyncio
+async def test_new_document_rolls_back_upserted_points_when_update_fails(mock_dependencies):
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    async def update_side_effect(doc: Document) -> Document:
+        if doc.status == "processed":
+            raise RuntimeError("mongo down")
+        return doc
+
+    mock_dependencies["doc_repo"].update = AsyncMock(side_effect=update_side_effect)
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="three_chunks.txt",
+        mime_type="text/plain",
+        content=_multi_chunk_content(3),
+    )
+
+    with pytest.raises(RuntimeError, match="mongo down"):
+        await use_case.execute(command)
+
+    expected_ids = [_child_point_id("doc-123", i) for i in range(3)]
+    mock_dependencies["vector_store"].delete_points_by_ids.assert_awaited_once_with(expected_ids)
+    last_doc = mock_dependencies["doc_repo"].update.await_args_list[-1].args[0]
+    assert last_doc.status == "failed"
+    assert last_doc.chunk_count == 0
+    assert last_doc.error_message == "mongo down"
+
+
+@pytest.mark.asyncio
+async def test_reindex_chunk_increase_rolls_back_only_added_points_on_update_failure(
+    mock_dependencies,
+):
+    doc_id = "doc-reindex-grow"
+    p0, p1, p2 = (_child_point_id(doc_id, i) for i in range(3))
+    existing_doc = Document(
+        id=doc_id,
+        file_name="grow.txt",
+        mime_type="text/plain",
+        chunk_count=2,
+        status="processed",
+        created_at=datetime.now(UTC),
+    )
+    mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=existing_doc)
+    mock_dependencies["vector_store"].find_point_ids_by_document_id = AsyncMock(
+        return_value=[p0, p1]
+    )
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    async def update_side_effect(doc: Document) -> Document:
+        if doc.error_message is None:
+            raise RuntimeError("mongo down")
+        return doc
+
+    mock_dependencies["doc_repo"].update = AsyncMock(side_effect=update_side_effect)
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        document_id=doc_id,
+        file_name="grow.txt",
+        mime_type="text/plain",
+        content=_multi_chunk_content(3),
+    )
+
+    with pytest.raises(RuntimeError, match="mongo down"):
+        await use_case.execute(command)
+
+    mock_dependencies["vector_store"].delete_points_by_ids.assert_awaited_once_with([p2])
+    last_doc = mock_dependencies["doc_repo"].update.await_args_list[-1].args[0]
+    assert last_doc.status == "processed"
+    assert last_doc.chunk_count == 2
+    assert last_doc.error_message == "mongo down"
+
+
+@pytest.mark.asyncio
+async def test_reindex_rolls_back_only_added_points_on_stale_delete_failure(mock_dependencies):
+    doc_id = "doc-reindex-stale-fail"
+    p0, p1, p2 = (_child_point_id(doc_id, i) for i in range(3))
+    existing_doc = Document(
+        id=doc_id,
+        file_name="grow.txt",
+        mime_type="text/plain",
+        chunk_count=3,
+        status="processed",
+        created_at=datetime.now(UTC),
+    )
+    mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=existing_doc)
+    mock_dependencies["vector_store"].find_point_ids_by_document_id = AsyncMock(
+        return_value=[p0, p1, "stale-old-1"]
+    )
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    call_count = 0
+
+    async def delete_side_effect(point_ids: list[str]) -> None:
+        nonlocal call_count
+        call_count += 1
+        if call_count == 1:
+            raise RuntimeError("stale delete failed")
+
+    mock_dependencies["vector_store"].delete_points_by_ids = AsyncMock(
+        side_effect=delete_side_effect
+    )
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        document_id=doc_id,
+        file_name="grow.txt",
+        mime_type="text/plain",
+        content=_multi_chunk_content(3),
+    )
+
+    with pytest.raises(RuntimeError, match="stale delete failed"):
+        await use_case.execute(command)
+
+    calls = [
+        call.args[0]
+        for call in mock_dependencies["vector_store"].delete_points_by_ids.await_args_list
+    ]
+    assert calls == [["stale-old-1"], [p2]]
+    last_doc = mock_dependencies["doc_repo"].update.await_args[0][0]
+    assert last_doc.status == "processed"
+    assert last_doc.chunk_count == 3
+    assert last_doc.error_message == "stale delete failed"
+
+
+@pytest.mark.asyncio
+async def test_reindex_chunk_decrease_skips_rollback_when_stale_delete_fails(mock_dependencies):
+    doc_id = "doc-reindex-shrink"
+    p0, p1, p2 = (_child_point_id(doc_id, i) for i in range(3))
+    existing_doc = Document(
+        id=doc_id,
+        file_name="shrink.txt",
+        mime_type="text/plain",
+        chunk_count=3,
+        status="processed",
+        created_at=datetime.now(UTC),
+    )
+    mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=existing_doc)
+    mock_dependencies["vector_store"].find_point_ids_by_document_id = AsyncMock(
+        return_value=[p0, p1, p2]
+    )
+    mock_dependencies["vector_store"].delete_points_by_ids = AsyncMock(
+        side_effect=RuntimeError("stale delete timeout")
+    )
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        document_id=doc_id,
+        file_name="shrink.txt",
+        mime_type="text/plain",
+        content=b"Single short chunk.",
+    )
+
+    with pytest.raises(RuntimeError, match="stale delete timeout"):
+        await use_case.execute(command)
+
+    mock_dependencies["vector_store"].delete_points_by_ids.assert_awaited_once_with([p1, p2])
+    last_doc = mock_dependencies["doc_repo"].update.await_args[0][0]
+    assert last_doc.status == "processed"
+    assert last_doc.chunk_count == 3
+    assert last_doc.error_message == "stale delete timeout"
+
+
+@pytest.mark.asyncio
+async def test_reindex_same_chunk_count_skips_rollback_when_update_fails(mock_dependencies):
+    doc_id = "doc-reindex-same"
+    p0, p1 = (_child_point_id(doc_id, i) for i in range(2))
+    existing_doc = Document(
+        id=doc_id,
+        file_name="same.txt",
+        mime_type="text/plain",
+        chunk_count=2,
+        status="processed",
+        created_at=datetime.now(UTC),
+    )
+    mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=existing_doc)
+    mock_dependencies["vector_store"].find_point_ids_by_document_id = AsyncMock(
+        return_value=[p0, p1]
+    )
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    async def update_side_effect(doc: Document) -> Document:
+        if doc.error_message is None:
+            raise RuntimeError("mongo write error")
+        return doc
+
+    mock_dependencies["doc_repo"].update = AsyncMock(side_effect=update_side_effect)
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        document_id=doc_id,
+        file_name="same.txt",
+        mime_type="text/plain",
+        content=_multi_chunk_content(2),
+    )
+
+    with pytest.raises(RuntimeError, match="mongo write error"):
+        await use_case.execute(command)
+
+    mock_dependencies["vector_store"].delete_points_by_ids.assert_not_called()
+    last_doc = mock_dependencies["doc_repo"].update.await_args_list[-1].args[0]
+    assert last_doc.status == "processed"
+    assert last_doc.chunk_count == 2
+    assert last_doc.error_message == "mongo write error"
+
+
+@pytest.mark.asyncio
+async def test_rollback_secondary_error_logs_warning_and_preserves_original_exception(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    async def update_side_effect(doc: Document) -> Document:
+        if doc.status == "processed":
+            raise RuntimeError("mongo write error")
+        return doc
+
+    mock_dependencies["doc_repo"].update = AsyncMock(side_effect=update_side_effect)
+    mock_dependencies["vector_store"].delete_points_by_ids = AsyncMock(
+        side_effect=ConnectionError("qdrant down")
+    )
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="new.txt",
+        mime_type="text/plain",
+        content=b"Short content.",
+    )
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="mongo write error"):
+        await use_case.execute(command)
+
+    assert mock_dependencies["doc_repo"].update.await_count == 2
+    last_doc = mock_dependencies["doc_repo"].update.await_args_list[-1].args[0]
+    assert last_doc.status == "failed"
+    assert last_doc.chunk_count == 0
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_rollback_and_status_update_errors_both_preserve_original_exception(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    mock_dependencies["doc_repo"].update = AsyncMock(
+        side_effect=[RuntimeError("mongo write error"), OSError("mongo still down")]
+    )
+    mock_dependencies["vector_store"].delete_points_by_ids = AsyncMock(
+        side_effect=ConnectionError("qdrant down")
+    )
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="new.txt",
+        mime_type="text/plain",
+        content=b"Short content.",
+    )
+
+    with caplog.at_level("WARNING"), pytest.raises(RuntimeError, match="mongo write error"):
+        await use_case.execute(command)
+
+    assert mock_dependencies["doc_repo"].update.await_count == 2
+    warning_records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning_records) == 2
 
 
 

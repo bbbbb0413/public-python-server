@@ -46,16 +46,25 @@ class DocumentRepository:
     async def save_original_file(
         self, document_id: str, content: bytes, file_name: str, mime_type: str
     ) -> None:
-        """업로드된 원본 파일을 GridFS에 저장한다.
+        """업로드된 원본 파일을 GridFS에 안전하게 저장한다.
 
-        재인제스트 시 기존 파일을 지우고 새로 저장한다.
+        새 파일을 먼저 업로드한 뒤 이전 리비전만 정리하여, 업로드 실패 시
+        기존 원본 파일이 유실되지 않도록 한다.
         """
-        await self._delete_original_file(document_id)
-        await self._gridfs.upload_from_stream(
+        new_file_id = await self._gridfs.upload_from_stream(
             document_id,
             content,
             metadata={"fileName": file_name, "mimeType": mime_type},
         )
+        try:
+            await self._delete_original_file(document_id, exclude_id=new_file_id)
+        except Exception:
+            logger.warning(
+                "원본 파일 구버전 정리 실패 (무시하고 계속 진행): document_id=%s, new_file_id=%s",
+                document_id,
+                new_file_id,
+                exc_info=True,
+            )
 
     async def get_original_file(self, document_id: str) -> tuple[bytes, str, str] | None:
         """(content, file_name, mime_type)를 반환한다. 원본이 없으면 None."""
@@ -71,8 +80,12 @@ class DocumentRepository:
             metadata.get("mimeType", "application/octet-stream"),
         )
 
-    async def _delete_original_file(self, document_id: str) -> None:
+    async def _delete_original_file(
+        self, document_id: str, exclude_id: Any | None = None
+    ) -> None:
         async for grid_out in self._gridfs.find({"filename": document_id}):
+            if exclude_id is not None and grid_out._id == exclude_id:
+                continue
             await self._gridfs.delete(grid_out._id)
 
     async def persist(self, document: Document) -> Document:

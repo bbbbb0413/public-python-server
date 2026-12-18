@@ -28,38 +28,110 @@ def _empty_async_cursor():
 
 
 @pytest.mark.asyncio
-async def test_save_original_file_deletes_existing_then_uploads():
+async def test_save_original_file_uploads_then_finds_when_no_existing_files():
     repo, mock_gridfs = _make_repo()
-    mock_gridfs.find = MagicMock(return_value=_empty_async_cursor())
-    mock_gridfs.upload_from_stream = AsyncMock()
+    call_order: list[str] = []
+
+    async def upload_side_effect(*args, **kwargs):
+        call_order.append("upload")
+        return "new-1"
+
+    def find_side_effect(query):
+        call_order.append("find")
+        return _empty_async_cursor()
+
+    mock_gridfs.upload_from_stream = AsyncMock(side_effect=upload_side_effect)
+    mock_gridfs.find = MagicMock(side_effect=find_side_effect)
+    mock_gridfs.delete = AsyncMock()
 
     await repo.save_original_file("doc-1", b"hello world", "a.txt", "text/plain")
 
-    mock_gridfs.find.assert_called_once_with({"filename": "doc-1"})
+    assert call_order == ["upload", "find"]
     mock_gridfs.upload_from_stream.assert_awaited_once_with(
         "doc-1",
         b"hello world",
         metadata={"fileName": "a.txt", "mimeType": "text/plain"},
     )
+    mock_gridfs.find.assert_called_once_with({"filename": "doc-1"})
+    mock_gridfs.delete.assert_not_called()
 
 
 @pytest.mark.asyncio
-async def test_save_original_file_removes_previous_version_first():
+async def test_save_original_file_uploads_then_deletes_only_previous_versions():
+    repo, mock_gridfs = _make_repo()
+    call_order: list[tuple[str, ...]] = []
+
+    async def upload_side_effect(*args, **kwargs):
+        call_order.append(("upload",))
+        return "new-2"
+
+    def find_side_effect(query):
+        call_order.append(("find",))
+
+        async def _cursor():
+            for file_id in ("old-1", "new-2"):
+                item = MagicMock()
+                item._id = file_id
+                yield item
+
+        return _cursor()
+
+    async def delete_side_effect(file_id):
+        call_order.append(("delete", file_id))
+
+    mock_gridfs.upload_from_stream = AsyncMock(side_effect=upload_side_effect)
+    mock_gridfs.find = MagicMock(side_effect=find_side_effect)
+    mock_gridfs.delete = AsyncMock(side_effect=delete_side_effect)
+
+    await repo.save_original_file("doc-1", b"new", "a.txt", "text/plain")
+
+    assert call_order == [("upload",), ("find",), ("delete", "old-1")]
+    mock_gridfs.upload_from_stream.assert_awaited_once_with(
+        "doc-1",
+        b"new",
+        metadata={"fileName": "a.txt", "mimeType": "text/plain"},
+    )
+    mock_gridfs.delete.assert_awaited_once_with("old-1")
+
+
+@pytest.mark.asyncio
+async def test_save_original_file_preserves_existing_file_when_upload_fails():
+    repo, mock_gridfs = _make_repo()
+    mock_gridfs.upload_from_stream = AsyncMock(side_effect=RuntimeError("GridFS write failed"))
+    mock_gridfs.find = MagicMock()
+    mock_gridfs.delete = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="GridFS write failed"):
+        await repo.save_original_file("doc-1", b"new", "a.txt", "text/plain")
+
+    mock_gridfs.find.assert_not_called()
+    mock_gridfs.delete.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_save_original_file_logs_warning_when_cleanup_fails(
+    caplog: pytest.LogCaptureFixture,
+):
     repo, mock_gridfs = _make_repo()
 
     async def existing_cursor():
         old = MagicMock()
-        old._id = "old-file-id"
+        old._id = "old-1"
         yield old
 
+    mock_gridfs.upload_from_stream = AsyncMock(return_value="new-2")
     mock_gridfs.find = MagicMock(return_value=existing_cursor())
-    mock_gridfs.delete = AsyncMock()
-    mock_gridfs.upload_from_stream = AsyncMock()
+    mock_gridfs.delete = AsyncMock(side_effect=RuntimeError("delete timeout"))
 
-    await repo.save_original_file("doc-1", b"new content", "a.txt", "text/plain")
+    with caplog.at_level("WARNING"):
+        await repo.save_original_file("doc-1", b"new", "a.txt", "text/plain")
 
-    mock_gridfs.delete.assert_awaited_once_with("old-file-id")
     mock_gridfs.upload_from_stream.assert_awaited_once()
+    mock_gridfs.delete.assert_awaited_once_with("old-1")
+    warning_records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning_records) == 1
+    assert "doc-1" in warning_records[0].getMessage()
+    assert "new-2" in warning_records[0].getMessage()
 
 
 @pytest.mark.asyncio
@@ -104,15 +176,43 @@ async def test_get_original_file_returns_none_when_missing():
 
 
 @pytest.mark.asyncio
-async def test_remove_deletes_original_file_and_document_record():
+async def test_remove_deletes_all_original_file_revisions_and_document_record():
     repo, mock_gridfs = _make_repo()
-    mock_gridfs.find = MagicMock(return_value=_empty_async_cursor())
+
+    async def revisions_cursor():
+        for file_id in ("rev-1", "rev-2"):
+            item = MagicMock()
+            item._id = file_id
+            yield item
+
+    mock_gridfs.find = MagicMock(return_value=revisions_cursor())
+    mock_gridfs.delete = AsyncMock()
     repo._collection.delete_one = AsyncMock()
 
     await repo.remove("507f1f77bcf86cd799439011")
 
     mock_gridfs.find.assert_called_once_with({"filename": "507f1f77bcf86cd799439011"})
+    assert [call.args[0] for call in mock_gridfs.delete.await_args_list] == ["rev-1", "rev-2"]
     repo._collection.delete_one.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_remove_propagates_error_when_original_file_delete_fails():
+    repo, mock_gridfs = _make_repo()
+
+    async def revisions_cursor():
+        item = MagicMock()
+        item._id = "rev-1"
+        yield item
+
+    mock_gridfs.find = MagicMock(return_value=revisions_cursor())
+    mock_gridfs.delete = AsyncMock(side_effect=RuntimeError("gridfs delete failed"))
+    repo._collection.delete_one = AsyncMock()
+
+    with pytest.raises(RuntimeError, match="gridfs delete failed"):
+        await repo.remove("507f1f77bcf86cd799439011")
+
+    repo._collection.delete_one.assert_not_called()
 
 
 @pytest.mark.asyncio
