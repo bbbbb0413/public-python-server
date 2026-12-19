@@ -657,9 +657,16 @@ async def test_consumer_cancelled_during_simple_stream_does_not_emit_critiquing(
     critiquing 진행 이벤트 및 비평 LLM 호출이 발생하지 않는다.
     """
     redis_mock = MagicMock(spec=Redis)
-    redis_mock.xadd = AsyncMock()
+    cancelled = False
+
+    async def fake_xadd(_key: str, fields: dict[str, str]) -> None:
+        nonlocal cancelled
+        if fields.get("type") == "token":
+            cancelled = True
+
+    redis_mock.xadd = AsyncMock(side_effect=fake_xadd)
     # __SOURCES, 첫 토큰 정상 처리 후 두 번째 토큰에서 취소 감지
-    redis_mock.get = AsyncMock(side_effect=[None, None, b"1", b"1"])
+    redis_mock.get = AsyncMock(side_effect=lambda _key: b"1" if cancelled else None)
 
     chunk = _make_chunk()
     mock_hybrid_search = AsyncMock(spec=HybridSearchUseCase)

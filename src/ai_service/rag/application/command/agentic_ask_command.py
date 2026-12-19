@@ -6,6 +6,7 @@ from ai_service.rag.schemas import IterationBudget
 
 ProgressCallback = Callable[[dict[str, Any]], Awaitable[None] | None]
 ContextsCallback = Callable[[list[str]], Awaitable[None] | None]
+CancelCheckCallback = Callable[[], Awaitable[bool] | bool]
 
 
 @dataclass(frozen=True)
@@ -21,5 +22,6 @@ class AgenticAskCommand:
     on_progress: ProgressCallback | None = None
     session_id: str | None = None
     on_contexts: ContextsCallback | None = None
+    is_cancelled: CancelCheckCallback | None = None
 
 

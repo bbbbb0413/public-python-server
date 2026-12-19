@@ -126,6 +126,26 @@ class AskRequestedConsumer:
             nonlocal eval_contexts
             eval_contexts = list(contexts)
 
+        was_cancelled = False
+
+        async def check_cancelled() -> bool:
+            nonlocal was_cancelled
+            if was_cancelled:
+                return True
+            try:
+                is_cancelled = await self._redis.get(f"job:{message.job_id}:cancelled")
+            except Exception:
+                logger.warning(
+                    "ask job 취소 상태 조회 실패 (정상 진행): jobId=%s",
+                    message.job_id,
+                    exc_info=True,
+                )
+                return False
+            if is_cancelled:
+                was_cancelled = True
+                return True
+            return False
+
         if complexity == "complex":
             last_refined_queries = []
 
@@ -172,6 +192,7 @@ class AskRequestedConsumer:
                     on_progress=on_progress,
                     session_id=session.get_session_id() if session else None,
                     on_contexts=on_contexts,
+                    is_cancelled=check_cancelled,
                 )
             )
         else:
@@ -193,6 +214,7 @@ class AskRequestedConsumer:
                     session_id=session.get_session_id() if session else None,
                     on_progress=on_simple_progress,
                     on_contexts=on_contexts,
+                    is_cancelled=check_cancelled,
                 )
             )
 
@@ -201,50 +223,52 @@ class AskRequestedConsumer:
         # 에이전틱 경로는 자체 on_progress로 searching/generating/critiquing/refining을
         # 이미 관리하므로 여기서는 단순 경로에서만 "generating" 전환을 한 번 알린다.
         generating_announced = complexity == "complex"
-        was_cancelled = False
-        async for chunk in stream:
-            is_cancelled = await self._redis.get(f"job:{message.job_id}:cancelled")
-            if is_cancelled:
-                logger.info("ask job 취소 감지됨: jobId=%s", message.job_id)
-                was_cancelled = True
-                break
+        try:
+            async for chunk in stream:
+                if await check_cancelled():
+                    logger.info("ask job 취소 감지됨: jobId=%s", message.job_id)
+                    break
 
-            if chunk.startswith(_REWRITTEN_QUERY_PREFIX):
-                last_rewritten_query = chunk[len(_REWRITTEN_QUERY_PREFIX) :]
-                if last_rewritten_query.strip() and not generating_announced:
-                    await self._publisher.publish_progress(
-                        message.job_id,
-                        {
-                            "iteration": 0,
-                            "phase": "searching",
-                            "rewrittenQuery": last_rewritten_query,
-                        },
-                    )
-            elif chunk.startswith(_SOURCES_PREFIX):
-                sources = json.loads(chunk[len(_SOURCES_PREFIX) :])
-                await self._publisher.publish_sources(message.job_id, sources)
-                if not generating_announced:
-                    await self._publisher.publish_progress(
-                        message.job_id, {"iteration": 0, "phase": "generating"}
-                    )
-                    generating_announced = True
-            elif chunk.startswith(_CONFIDENCE_PREFIX):
-                meta = json.loads(chunk[len(_CONFIDENCE_PREFIX) :])
-                if "confidence" in meta:
-                    last_confidence = meta["confidence"]
-                if "missing" in meta:
-                    last_missing = meta["missing"]
-                if "isBudgetExhausted" in meta:
-                    is_budget_exhausted = bool(meta["isBudgetExhausted"])
-            else:
-                if not generating_announced:
-                    await self._publisher.publish_progress(
-                        message.job_id, {"iteration": 0, "phase": "generating"}
-                    )
-                    generating_announced = True
-                safe = composition.secret_pii_scanner.mask(chunk)
-                collected.append(safe)
-                await self._publisher.publish_token(message.job_id, safe)
+                if chunk.startswith(_REWRITTEN_QUERY_PREFIX):
+                    last_rewritten_query = chunk[len(_REWRITTEN_QUERY_PREFIX) :]
+                    if last_rewritten_query.strip() and not generating_announced:
+                        await self._publisher.publish_progress(
+                            message.job_id,
+                            {
+                                "iteration": 0,
+                                "phase": "searching",
+                                "rewrittenQuery": last_rewritten_query,
+                            },
+                        )
+                elif chunk.startswith(_SOURCES_PREFIX):
+                    sources = json.loads(chunk[len(_SOURCES_PREFIX) :])
+                    await self._publisher.publish_sources(message.job_id, sources)
+                    if not generating_announced:
+                        await self._publisher.publish_progress(
+                            message.job_id, {"iteration": 0, "phase": "generating"}
+                        )
+                        generating_announced = True
+                elif chunk.startswith(_CONFIDENCE_PREFIX):
+                    meta = json.loads(chunk[len(_CONFIDENCE_PREFIX) :])
+                    if "confidence" in meta:
+                        last_confidence = meta["confidence"]
+                    if "missing" in meta:
+                        last_missing = meta["missing"]
+                    if "isBudgetExhausted" in meta:
+                        is_budget_exhausted = bool(meta["isBudgetExhausted"])
+                else:
+                    if not generating_announced:
+                        await self._publisher.publish_progress(
+                            message.job_id, {"iteration": 0, "phase": "generating"}
+                        )
+                        generating_announced = True
+                    safe = composition.secret_pii_scanner.mask(chunk)
+                    collected.append(safe)
+                    await self._publisher.publish_token(message.job_id, safe)
+        finally:
+            aclose = getattr(stream, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
         if session is not None and (collected or was_cancelled):
             full_response = "".join(collected) if collected else "답변 생성이 중단되었습니다."
@@ -285,6 +309,11 @@ class AskRequestedConsumer:
             if done_data is None:
                 done_data = {}
             done_data["rewrittenQuery"] = last_rewritten_query
+
+        if was_cancelled:
+            if done_data is None:
+                done_data = {}
+            done_data["isCancelled"] = True
 
         await self._publisher.publish_done(message.job_id, done_data)
 
