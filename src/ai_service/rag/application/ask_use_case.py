@@ -14,6 +14,7 @@ from ai_service.prompt.schemas import PromptTemplate
 from ai_service.prompt.service import PromptService
 from ai_service.rag.application.ask_command import AskCommand
 from ai_service.rag.application.command.agentic_ask_command import (
+    CancelCheckCallback,
     ContextsCallback,
     ProgressCallback,
 )
@@ -82,6 +83,9 @@ class AskUseCase:
         self._semantic_cache_ttl = settings.semantic_cache_ttl_seconds
 
     async def execute(self, command: AskCommand) -> AsyncIterator[str]:
+        if await self._check_cancelled(command.is_cancelled):
+            return
+
         tenant = command.tenant or DEFAULT_TENANT
 
         conversation_history = command.conversation_history
@@ -97,6 +101,8 @@ class AskUseCase:
             search_question = await self._query_rewriter.rewrite(
                 command.question, conversation_history
             )
+            if await self._check_cancelled(command.is_cancelled):
+                return
 
         if search_question != command.question:
             yield f"__REWRITTEN_QUERY:{search_question}"
@@ -104,6 +110,9 @@ class AskUseCase:
         hybrid_result = await self._hybrid_search.execute(
             HybridSearchCommand(search_question, command.top_k, command.use_hyde)
         )
+        if await self._check_cancelled(command.is_cancelled):
+            return
+
         query_embedding = hybrid_result.query_embedding
         chunks = hybrid_result.chunks
         await self._emit_contexts(command.on_contexts, self._build_eval_contexts(chunks))
@@ -143,6 +152,8 @@ class AskUseCase:
         if cached:
             yield cached
             if chunks:
+                if await self._check_cancelled(command.is_cancelled):
+                    return
                 yield await self._critique_meta(
                     search_question,
                     cached,
@@ -159,6 +170,8 @@ class AskUseCase:
             if semantic_hit:
                 yield semantic_hit.answer
                 if chunks:
+                    if await self._check_cancelled(command.is_cancelled):
+                        return
                     yield await self._critique_meta(
                         search_question,
                         semantic_hit.answer,
@@ -175,11 +188,46 @@ class AskUseCase:
             conversation_history,
             prompt_template=prompt_template,
         )
+        if await self._check_cancelled(command.is_cancelled):
+            return
+
         collected: list[str] = []
+        cancelled = False
         gateway_command = GatewayCallCommand(messages, RAG_PROMPT_NAME, tenant)
-        async for token in self._stream_filtered(self._llm_gateway.stream(gateway_command)):
-            collected.append(token)
-            yield token
+
+        async def _stream_with_cancel() -> AsyncIterator[str]:
+            nonlocal cancelled
+            raw_stream = self._llm_gateway.stream(gateway_command)
+            try:
+                async for raw_token in raw_stream:
+                    if await self._check_cancelled(command.is_cancelled):
+                        cancelled = True
+                        break
+                    yield raw_token
+            finally:
+                aclose = getattr(raw_stream, "aclose", None)
+                if aclose is not None:
+                    await aclose()
+
+        raw_cancel_stream = _stream_with_cancel()
+        filtered_stream = self._stream_filtered(raw_cancel_stream)
+        try:
+            async for token in filtered_stream:
+                if cancelled or await self._check_cancelled(command.is_cancelled):
+                    cancelled = True
+                    break
+                collected.append(token)
+                yield token
+        finally:
+            aclose_filtered = getattr(filtered_stream, "aclose", None)
+            if aclose_filtered is not None:
+                await aclose_filtered()
+            aclose_raw_cancel = getattr(raw_cancel_stream, "aclose", None)
+            if aclose_raw_cancel is not None:
+                await aclose_raw_cancel()
+
+        if cancelled or await self._check_cancelled(command.is_cancelled):
+            return
 
         answer = "".join(collected)
         masked_answer = self._secret_pii_scanner.mask(answer)
@@ -224,6 +272,19 @@ class AskUseCase:
                 critique_missing = []
         confidence_meta = json.dumps({"confidence": confidence, "missing": critique_missing})
         return f"__CONFIDENCE:{confidence_meta}"
+
+    @staticmethod
+    async def _check_cancelled(callback: CancelCheckCallback | None) -> bool:
+        if callback is None:
+            return False
+        try:
+            res = callback()
+            if inspect.isawaitable(res):
+                return bool(await res)
+            return bool(res)
+        except Exception:
+            logger.warning("AskUseCase 취소 여부 확인 실패 (정상 진행)", exc_info=True)
+            return False
 
     @staticmethod
     async def _emit_progress(
@@ -325,8 +386,14 @@ class AskUseCase:
 
     @staticmethod
     async def _stream_filtered(source: AsyncIterator[str]) -> AsyncIterator[str]:
-        async for token in filter_token_stream(source):
-            yield token
+        inner = filter_token_stream(source)
+        try:
+            async for token in inner:
+                yield token
+        finally:
+            aclose = getattr(inner, "aclose", None)
+            if aclose is not None:
+                await aclose()
 
     async def _build_rag_messages(
         self,

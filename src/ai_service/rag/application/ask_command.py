@@ -1,6 +1,7 @@
 from dataclasses import dataclass
 
 from ai_service.rag.application.command.agentic_ask_command import (
+    CancelCheckCallback,
     ContextsCallback,
     ProgressCallback,
 )
@@ -17,3 +18,4 @@ class AskCommand:
     session_id: str | None = None
     on_progress: ProgressCallback | None = None
     on_contexts: ContextsCallback | None = None
+    is_cancelled: CancelCheckCallback | None = None

@@ -12,6 +12,7 @@ from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 from ai_service.prompt.service import PromptService
 from ai_service.rag.application.command.agentic_ask_command import (
     AgenticAskCommand,
+    CancelCheckCallback,
     ContextsCallback,
     ProgressCallback,
 )
@@ -68,6 +69,9 @@ class AgenticAskUseCase:
         self._query_rewriter = query_rewriter
 
     async def execute(self, command: AgenticAskCommand) -> AsyncIterator[str]:
+        if await self._check_cancelled(command.is_cancelled):
+            return
+
         callback = command.on_progress or self._on_progress
         tenant = command.tenant or DEFAULT_TENANT
         start_time = time.monotonic()
@@ -103,6 +107,9 @@ class AgenticAskUseCase:
         )
 
         while True:
+            if await self._check_cancelled(command.is_cancelled):
+                return
+
             await self._emit_progress(
                 callback,
                 iteration,
@@ -117,6 +124,9 @@ class AgenticAskUseCase:
             hybrid_result = await self._hybrid_search.execute(
                 HybridSearchCommand(current_query, command.top_k, use_hyde)
             )
+            if await self._check_cancelled(command.is_cancelled):
+                return
+
             chunks = hybrid_result.chunks
 
             sources_updated = False
@@ -168,42 +178,73 @@ class AgenticAskUseCase:
                 previous_answer=previous_answer if iteration > 1 and previous_answer else None,
                 missing_items=last_missing if iteration > 1 and previous_answer else None,
             )
+            if await self._check_cancelled(command.is_cancelled):
+                return
+
             collected: list[str] = []
             budget_exhausted = False
+            cancelled = False
             needs_separator = bool(iteration_answers)
 
             async def _stream_with_budget(
                 msgs: list[LlmMessage] = messages,
                 used_tokens: int = tokens_used,
             ) -> AsyncIterator[str]:
-                nonlocal budget_exhausted
+                nonlocal budget_exhausted, cancelled
                 raw_chars = 0
-                async for raw_token in self._llm_gateway.stream(
+                raw_stream = self._llm_gateway.stream(
                     GatewayCallCommand(msgs, RAG_PROMPT_NAME, tenant)
-                ):
-                    raw_chars += len(raw_token)
-                    cur_tok = -(-raw_chars // APPROX_CHARS_PER_TOKEN)
-                    el_ms = (time.monotonic() - start_time) * 1000
-                    yield raw_token
-                    if command.budget.is_resource_exhausted(used_tokens + cur_tok, el_ms):
+                )
+                try:
+                    async for raw_token in raw_stream:
+                        if await self._check_cancelled(command.is_cancelled):
+                            cancelled = True
+                            break
+                        raw_chars += len(raw_token)
+                        cur_tok = -(-raw_chars // APPROX_CHARS_PER_TOKEN)
+                        el_ms = (time.monotonic() - start_time) * 1000
+                        yield raw_token
+                        if command.budget.is_resource_exhausted(used_tokens + cur_tok, el_ms):
+                            budget_exhausted = True
+                            break
+                finally:
+                    aclose = getattr(raw_stream, "aclose", None)
+                    if aclose is not None:
+                        await aclose()
+
+            budget_stream = _stream_with_budget()
+            filtered_stream = filter_token_stream(budget_stream)
+            try:
+                async for token in filtered_stream:
+                    if cancelled or await self._check_cancelled(command.is_cancelled):
+                        cancelled = True
+                        break
+                    masked_token = self._secret_pii_scanner.mask(token)
+                    if not masked_token:
+                        continue
+                    if needs_separator:
+                        yield "\n\n"
+                        needs_separator = False
+                    collected.append(masked_token)
+                    yield masked_token
+
+                    current_tokens = -(-len("".join(collected)) // APPROX_CHARS_PER_TOKEN)
+                    elapsed_ms = (time.monotonic() - start_time) * 1000
+                    if command.budget.is_resource_exhausted(
+                        tokens_used + current_tokens, elapsed_ms
+                    ):
                         budget_exhausted = True
                         break
+            finally:
+                aclose_filtered = getattr(filtered_stream, "aclose", None)
+                if aclose_filtered is not None:
+                    await aclose_filtered()
+                aclose_budget = getattr(budget_stream, "aclose", None)
+                if aclose_budget is not None:
+                    await aclose_budget()
 
-            async for token in filter_token_stream(_stream_with_budget()):
-                masked_token = self._secret_pii_scanner.mask(token)
-                if not masked_token:
-                    continue
-                if needs_separator:
-                    yield "\n\n"
-                    needs_separator = False
-                collected.append(masked_token)
-                yield masked_token
-
-                current_tokens = -(-len("".join(collected)) // APPROX_CHARS_PER_TOKEN)
-                elapsed_ms = (time.monotonic() - start_time) * 1000
-                if command.budget.is_resource_exhausted(tokens_used + current_tokens, elapsed_ms):
-                    budget_exhausted = True
-                    break
+            if cancelled or await self._check_cancelled(command.is_cancelled):
+                return
 
             masked_raw = "".join(collected)
             tokens_used += -(-len(masked_raw) // APPROX_CHARS_PER_TOKEN)
@@ -247,6 +288,8 @@ class AgenticAskUseCase:
                     iteration,
                     exc_info=True,
                 )
+                if await self._check_cancelled(command.is_cancelled):
+                    return
                 last_confidence = 0.0
                 last_missing = []
                 await self._emit_progress(
@@ -257,6 +300,9 @@ class AgenticAskUseCase:
                     last_missing,
                     refined_queries=refined_queries,
                 )
+                return
+
+            if await self._check_cancelled(command.is_cancelled):
                 return
 
             last_confidence = critique.get_confidence()
@@ -294,6 +340,19 @@ class AgenticAskUseCase:
                 next_query=masked_query,
             )
             iteration += 1
+
+    @staticmethod
+    async def _check_cancelled(callback: CancelCheckCallback | None) -> bool:
+        if callback is None:
+            return False
+        try:
+            res = callback()
+            if inspect.isawaitable(res):
+                return bool(await res)
+            return bool(res)
+        except Exception:
+            logger.warning("AgenticAskUseCase 취소 여부 확인 실패 (정상 진행)", exc_info=True)
+            return False
 
     async def _emit_progress(
         self,

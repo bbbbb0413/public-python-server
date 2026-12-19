@@ -1618,4 +1618,445 @@ async def test_ask_requested_consumer_simple_relays_on_progress_critiquing():
     assert last_token_idx < critiquing_idx < done_idx
 
 
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_cancelled_done_event_has_is_cancelled_flag_and_calls_aclose():
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(side_effect=[None, b"1"])
+
+    stream_closed = False
+
+    class TrackingStream:
+        def __init__(self, items: list[str]) -> None:
+            self._items = iter(items)
+
+        def __aiter__(self) -> "TrackingStream":
+            return self
+
+        async def __anext__(self) -> str:
+            try:
+                return next(self._items)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+    ask_use_case_mock.execute.side_effect = lambda _cmd: TrackingStream(
+        ["첫번째 토큰 ", "두번째 토큰 ", "세번째 토큰 "]
+    )
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    initial_session = ConversationSession.create("user-1", "취소 스트림 정리 질문")
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=initial_session)
+    session_repo_mock.persist = AsyncMock(return_value=initial_session)
+    session_repo_mock.update = AsyncMock(return_value=initial_session)
+
+    ragas_mock = MagicMock()
+    ragas_mock.evaluate = AsyncMock()
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+        ragas_eval_service=ragas_mock,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+
+    message = AskRequestedMessage(
+        job_id="test-job-cancel-aclose",
+        user_id="user-1",
+        question="취소 스트림 정리 질문",
+        session_id=initial_session.get_session_id(),
+    )
+    await consumer._process(message)
+
+    assert stream_closed is True
+    # AskCommand에 is_cancelled 콜백이 전달되었는지 확인
+    passed_command = ask_use_case_mock.execute.call_args[0][0]
+    assert passed_command.is_cancelled is not None
+
+    updated_session = session_repo_mock.update.await_args[0][0]
+    assert updated_session.turns[1].content == "첫번째 토큰 "
+    assert updated_session.turns[1].is_cancelled is True
+
+    done_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    done_data = json.loads(done_calls[0].args[1]["data"])
+    assert done_data["isCancelled"] is True
+    ragas_mock.evaluate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_normal_done_event_omits_is_cancelled():
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_ask_execute(_cmd) -> AsyncIterator[str]:
+        yield "정상 답변"
+        yield '__CONFIDENCE:{"confidence": 0.9, "missing": []}'
+
+    ask_use_case_mock.execute.side_effect = fake_ask_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(return_value=None)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(job_id="test-job-normal-done", user_id="user-1", question="정상 질문")
+    )
+
+    done_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    done_data = json.loads(done_calls[0].args[1]["data"])
+    assert "isCancelled" not in done_data
+    assert done_data == {"confidence": 0.9, "missing": []}
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_non_streaming_early_cancel_simple_persists_and_skips_ragas():
+    from ai_service.core.config import Settings
+    from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
+    from ai_service.prompt.schemas import PromptTemplate
+    from ai_service.prompt.service import PromptService
+    from ai_service.rag.application.conversational_query_rewriter_service import (
+        ConversationalQueryRewriter,
+    )
+    from ai_service.rag.application.hybrid_search_use_case import (
+        HybridSearchResult,
+        HybridSearchUseCase,
+    )
+
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    cancel_flag = False
+
+    async def fake_redis_get(key: str):
+        if key == "job:test-job-early-cancel:cancelled" and cancel_flag:
+            return b"1"
+        return None
+
+    redis_mock.get = AsyncMock(side_effect=fake_redis_get)
+
+    hybrid_search = AsyncMock(spec=HybridSearchUseCase)
+
+    async def fake_search(_cmd) -> HybridSearchResult:
+        nonlocal cancel_flag
+        cancel_flag = True
+        return HybridSearchResult(chunks=[], query_embedding=[0.1, 0.2])
+
+    hybrid_search.execute.side_effect = fake_search
+
+    llm_gateway = MagicMock(spec=LlmGatewayService)
+    prompt_service = AsyncMock(spec=PromptService)
+    prompt_service.execute.return_value = PromptTemplate.create(
+        "rag-qa-system", "Context: {{context}}\nDate: {{currentDate}}", ["context", "currentDate"]
+    )
+    llm_cache = AsyncMock()
+    llm_cache.get.return_value = None
+    semantic_cache = AsyncMock()
+    query_rewriter = AsyncMock(spec=ConversationalQueryRewriter)
+    query_rewriter.is_follow_up.return_value = False
+
+    initial_session = ConversationSession.create("user-1", "비스트리밍 취소 질문")
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=initial_session)
+    session_repo_mock.persist = AsyncMock(return_value=initial_session)
+    session_repo_mock.update = AsyncMock(return_value=initial_session)
+
+    ask_use_case = AskUseCase(
+        llm_gateway=llm_gateway,
+        hybrid_search=hybrid_search,
+        get_active_prompt=prompt_service,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+        settings=Settings(semantic_cache_enabled=False),
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=session_repo_mock,
+        query_rewriter=query_rewriter,
+    )
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    ragas_mock = MagicMock()
+    ragas_mock.evaluate = AsyncMock()
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+        ragas_eval_service=ragas_mock,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="test-job-early-cancel",
+            user_id="user-1",
+            question="비스트리밍 취소 질문",
+            session_id=initial_session.get_session_id(),
+        )
+    )
+
+    llm_gateway.stream.assert_not_called()
+    ragas_mock.evaluate.assert_not_called()
+
+    session_repo_mock.update.assert_awaited_once()
+    updated_session = session_repo_mock.update.await_args[0][0]
+    assert updated_session.turns[1].content == "답변 생성이 중단되었습니다."
+    assert updated_session.turns[1].is_cancelled is True
+
+    done_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    assert json.loads(done_calls[0].args[1]["data"]) == {"isCancelled": True}
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_passes_is_cancelled_to_agentic_and_handles_early_cancel():
+    from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
+    from ai_service.prompt.schemas import PromptTemplate
+    from ai_service.prompt.service import PromptService
+    from ai_service.rag.application.critique_generator_service import CritiqueGeneratorService
+    from ai_service.rag.application.hybrid_search_use_case import (
+        HybridSearchResult,
+        HybridSearchUseCase,
+    )
+    from ai_service.rag.application.query_refiner_service import QueryRefinerService
+
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    cancel_flag = False
+
+    async def fake_redis_get(key: str):
+        if key == "job:test-job-agentic-early-cancel:cancelled" and cancel_flag:
+            return b"1"
+        return None
+
+    redis_mock.get = AsyncMock(side_effect=fake_redis_get)
+
+    hybrid_search = AsyncMock(spec=HybridSearchUseCase)
+
+    async def fake_search(_cmd) -> HybridSearchResult:
+        nonlocal cancel_flag
+        cancel_flag = True
+        return HybridSearchResult(chunks=[], query_embedding=[0.1, 0.2])
+
+    hybrid_search.execute.side_effect = fake_search
+
+    llm_gateway = MagicMock(spec=LlmGatewayService)
+    prompt_service = AsyncMock(spec=PromptService)
+    prompt_service.execute.return_value = PromptTemplate.create(
+        "rag-qa-system", "Context: {{context}}\nDate: {{currentDate}}", ["context", "currentDate"]
+    )
+    critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    query_refiner = MagicMock(spec=QueryRefinerService)
+
+    initial_session = ConversationSession.create("user-1", "에이전틱 검색 후 취소")
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=initial_session)
+    session_repo_mock.persist = AsyncMock(return_value=initial_session)
+    session_repo_mock.update = AsyncMock(return_value=initial_session)
+
+    agentic_use_case = AgenticAskUseCase(
+        hybrid_search=hybrid_search,
+        llm_gateway=llm_gateway,
+        get_active_prompt=prompt_service,
+        critique_generator=critique_generator,
+        query_refiner=query_refiner,
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+    )
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "complex"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    ragas_mock = MagicMock()
+    ragas_mock.evaluate = AsyncMock()
+
+    composition = RagComposition(
+        ask_use_case=MagicMock(spec=AskUseCase),
+        agentic_ask_use_case=agentic_use_case,
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+        ragas_eval_service=ragas_mock,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="test-job-agentic-early-cancel",
+            user_id="user-1",
+            question="에이전틱 검색 후 취소",
+            session_id=initial_session.get_session_id(),
+        )
+    )
+
+    llm_gateway.stream.assert_not_called()
+    critique_generator.generate.assert_not_called()
+    ragas_mock.evaluate.assert_not_called()
+
+    updated_session = session_repo_mock.update.await_args[0][0]
+    assert updated_session.turns[1].content == "답변 생성이 중단되었습니다."
+    assert updated_session.turns[1].is_cancelled is True
+
+    done_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    done_data = json.loads(done_calls[0].args[1]["data"])
+    assert done_data["isCancelled"] is True
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_isolates_redis_cancel_check_exception(
+    caplog: pytest.LogCaptureFixture,
+):
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(side_effect=RuntimeError("redis connection reset"))
+
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_ask_execute(_cmd) -> AsyncIterator[str]:
+        yield "첫번째 "
+        yield "두번째"
+
+    ask_use_case_mock.execute.side_effect = fake_ask_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    initial_session = ConversationSession.create("user-1", "Redis 예외 테스트")
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=initial_session)
+    session_repo_mock.persist = AsyncMock(return_value=initial_session)
+    session_repo_mock.update = AsyncMock(return_value=initial_session)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+
+    with caplog.at_level("WARNING"):
+        await consumer._process(
+            AskRequestedMessage(
+                job_id="test-job-redis-error",
+                user_id="user-1",
+                question="Redis 예외 테스트",
+                session_id=initial_session.get_session_id(),
+            )
+        )
+
+    token_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "token"
+    ]
+    assert [c.args[1]["data"] for c in token_calls] == ["첫번째 ", "두번째"]
+
+    updated_session = session_repo_mock.update.await_args[0][0]
+    assert updated_session.turns[1].content == "첫번째 두번째"
+    assert updated_session.turns[1].is_cancelled is False
+
+    done_calls = [
+        call for call in redis_mock.xadd.await_args_list if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    assert "data" not in done_calls[0].args[1]
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
 

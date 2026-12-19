@@ -1668,3 +1668,347 @@ async def test_ask_use_case_isolates_on_contexts_exception(
 
     assert "".join(results[1:-1]) == "테스트 답변입니다."
     assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async_callback", [False, True])
+async def test_ask_use_case_cancels_immediately_on_entry(
+    is_async_callback: bool,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+
+    async def async_cancelled() -> bool:
+        return True
+
+    callback = async_cancelled if is_async_callback else (lambda: True)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    cmd = AskCommand(
+        question="즉시 취소 질문",
+        session_id="sess-1",
+        is_cancelled=callback,
+    )
+    results = [item async for item in use_case.execute(cmd)]
+
+    assert results == []
+    mock_session_repo.find_by_id.assert_not_called()
+    mock_query_rewriter.rewrite.assert_not_called()
+    mock_hybrid_search.execute.assert_not_called()
+    mock_llm_gateway.stream.assert_not_called()
+    mock_critique_generator.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_cancels_after_query_rewrite_before_hybrid_search(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    cancelled = False
+
+    async def fake_rewrite(_question: str, _history: list[dict[str, str]]) -> str:
+        nonlocal cancelled
+        cancelled = True
+        return "재작성된 질문"
+
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.side_effect = fake_rewrite
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    cmd = AskCommand(
+        question="그건 얼마야?",
+        conversation_history=[{"role": "user", "content": "환불 정책"}],
+        is_cancelled=lambda: cancelled,
+    )
+    results = [item async for item in use_case.execute(cmd)]
+
+    assert results == []
+    mock_query_rewriter.rewrite.assert_awaited_once()
+    mock_hybrid_search.execute.assert_not_called()
+    mock_llm_gateway.stream.assert_not_called()
+    mock_critique_generator.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_cancels_after_hybrid_search_before_llm_stream(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    cancelled = False
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+
+    async def fake_search(_cmd) -> HybridSearchResult:
+        nonlocal cancelled
+        cancelled = True
+        return HybridSearchResult(chunks=chunks, query_embedding=[0.1, 0.2])
+
+    mock_hybrid_search.execute.side_effect = fake_search
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    cmd = AskCommand(question="검색 직후 취소", is_cancelled=lambda: cancelled)
+    results = [item async for item in use_case.execute(cmd)]
+
+    assert results == []
+    mock_hybrid_search.execute.assert_awaited_once()
+    mock_get_active_prompt.execute.assert_not_called()
+    mock_llm_cache.get.assert_not_called()
+    mock_llm_gateway.stream.assert_not_called()
+    mock_llm_cache.set_with_ttl.assert_not_called()
+    mock_semantic_cache.store.assert_not_called()
+    mock_critique_generator.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_cancels_mid_raw_stream_without_newline_closes_stream_and_skips_cache(
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    cancelled = False
+    raw_stream_closed = False
+    pulled_tokens: list[str] = []
+
+    class TrackingRawStream:
+        def __init__(self, tokens: list[str]) -> None:
+            self._tokens = iter(tokens)
+
+        def __aiter__(self) -> "TrackingRawStream":
+            return self
+
+        async def __anext__(self) -> str:
+            nonlocal cancelled
+            try:
+                tok = next(self._tokens)
+            except StopIteration as exc:
+                raise StopAsyncIteration from exc
+            pulled_tokens.append(tok)
+            if len(pulled_tokens) == 2:
+                cancelled = True
+            return tok
+
+        async def aclose(self) -> None:
+            nonlocal raw_stream_closed
+            raw_stream_closed = True
+
+    mock_llm_gateway = MagicMock(spec=LlmGatewayService)
+    # 개행 없는 토큰들 -> filter_token_stream 버퍼에 묶여 있는 구간
+    mock_llm_gateway.stream.side_effect = lambda _cmd: TrackingRawStream(
+        ["첫번째 ", "두번째 ", "세번째"]
+    )
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    cmd = AskCommand(question="개행 없는 스트림 취소", is_cancelled=lambda: cancelled)
+    results = [item async for item in use_case.execute(cmd)]
+
+    assert raw_stream_closed is True
+    assert pulled_tokens == ["첫번째 ", "두번째 "]
+    assert not any(r.startswith("__CONFIDENCE:") for r in results)
+    mock_llm_cache.set_with_ttl.assert_not_called()
+    mock_semantic_cache.store.assert_not_called()
+    mock_critique_generator.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("cache_level", ["l1", "l2"])
+async def test_ask_use_case_cancels_after_cache_hit_before_critique(
+    cache_level: str,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    if cache_level == "l1":
+        mock_llm_cache.get.return_value = "L1 캐시 답변"
+        cfg = Settings(semantic_cache_enabled=False)
+    else:
+        mock_llm_cache.get.return_value = None
+        mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+            answer="L2 캐시 답변", score=0.95
+        )
+        cfg = Settings(semantic_cache_enabled=True, semantic_cache_threshold=0.85)
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    cancelled = False
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    results: list[str] = []
+    cmd = AskCommand(question="캐시 히트 후 취소", is_cancelled=lambda: cancelled)
+    async for item in use_case.execute(cmd):
+        results.append(item)
+        if not item.startswith("__"):
+            cancelled = True
+
+    assert any("캐시 답변" in r for r in results)
+    assert not any(r.startswith("__CONFIDENCE:") for r in results)
+    mock_critique_generator.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async_callback", [False, True])
+async def test_ask_use_case_isolates_is_cancelled_callback_exception(
+    is_async_callback: bool,
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    def failing_sync() -> bool:
+        raise RuntimeError("redis connection reset")
+
+    async def failing_async() -> bool:
+        raise RuntimeError("redis connection reset")
+
+    callback = failing_async if is_async_callback else failing_sync
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    with caplog.at_level("WARNING"):
+        cmd = AskCommand(question="취소 콜백 예외 테스트", is_cancelled=callback)
+        results = [item async for item in use_case.execute(cmd)]
+
+    assert "".join(results[1:-1]) == "테스트 답변입니다."
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+    mock_llm_cache.set_with_ttl.assert_awaited_once()
