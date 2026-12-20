@@ -163,9 +163,17 @@ class AskUseCase:
                 )
             return
 
-        if self._semantic_cache_enabled:
+        can_use_semantic_cache = self._semantic_cache_enabled and not conversation_history
+        semantic_scope: str | None = None
+        if can_use_semantic_cache:
+            semantic_scope = self._build_semantic_cache_scope(
+                chunks,
+                tenant=tenant,
+                user_id=command.user_id,
+                prompt_fingerprint=prompt_fingerprint,
+            )
             semantic_hit = await self._semantic_cache.find_similar(
-                query_embedding, self._semantic_threshold.get_value(), tenant
+                query_embedding, self._semantic_threshold.get_value(), semantic_scope
             )
             if semantic_hit:
                 yield semantic_hit.answer
@@ -232,9 +240,13 @@ class AskUseCase:
         answer = "".join(collected)
         masked_answer = self._secret_pii_scanner.mask(answer)
         await self._llm_cache.set_with_ttl(cache_key, masked_answer, self._cache_ttl)
-        if self._semantic_cache_enabled:
+        if can_use_semantic_cache and semantic_scope is not None:
             await self._semantic_cache.store(
-                query_embedding, command.question, masked_answer, self._semantic_cache_ttl, tenant
+                query_embedding,
+                command.question,
+                masked_answer,
+                self._semantic_cache_ttl,
+                semantic_scope,
             )
 
         if chunks:
@@ -383,6 +395,31 @@ class AskUseCase:
         serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
         digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
         return f"{LLM_CACHE_KEY_PREFIX}{digest}"
+
+    @staticmethod
+    def _build_semantic_cache_scope(
+        chunks: list[SimilaritySearchResult],
+        tenant: str = DEFAULT_TENANT,
+        user_id: str | None = None,
+        prompt_fingerprint: str = "",
+    ) -> str:
+        normalized_chunks = sorted(
+            (
+                c.metadata.document_id,
+                c.metadata.chunk_index,
+                c.metadata.parent_text or c.text,
+            )
+            for c in chunks
+        )
+        payload = {
+            "tenant": tenant,
+            "user_id": user_id or "",
+            "prompt_fingerprint": prompt_fingerprint,
+            "chunks": normalized_chunks,
+        }
+        serialized = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        digest = hashlib.sha256(serialized.encode("utf-8")).hexdigest()
+        return f"{tenant}_{digest[:24]}"
 
     @staticmethod
     async def _stream_filtered(source: AsyncIterator[str]) -> AsyncIterator[str]:

@@ -7,6 +7,7 @@ from ai_service.knowledge.dependencies import (
     DocumentRepositoryDep,
     IngestUseCaseDep,
     LlmCacheDep,
+    SemanticCacheDep,
     VectorStoreDep,
 )
 from ai_service.knowledge.schemas import ChunkOut, DocumentOut, IngestDocumentCommand
@@ -82,6 +83,7 @@ async def delete_document(
     repo: DocumentRepositoryDep,
     vector_store: VectorStoreDep,
     llm_cache: LlmCacheDep,
+    semantic_cache: SemanticCacheDep,
 ) -> None:
     await vector_store.delete_by_document_id(document_id)
     await repo.remove(document_id)
@@ -91,6 +93,15 @@ async def delete_document(
         except Exception:
             logger.warning(
                 "문서 삭제 후 LLM 캐시 무효화 실패 (무시하고 계속 진행): document_id=%s",
+                document_id,
+                exc_info=True,
+            )
+    if semantic_cache is not None:
+        try:
+            await semantic_cache.invalidate_all()
+        except Exception:
+            logger.warning(
+                "문서 삭제 후 시맨틱 캐시 무효화 실패 (무시하고 계속 진행): document_id=%s",
                 document_id,
                 exc_info=True,
             )

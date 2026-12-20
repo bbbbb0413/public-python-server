@@ -25,6 +25,7 @@ async def build_knowledge_composition(
     settings: Settings,
     mongo_db: AsyncIOMotorDatabase[dict[str, object]],
     llm_cache: Any | None = None,
+    semantic_cache: Any | None = None,
 ) -> KnowledgeComposition:
     llm_provider = build_llm_provider(settings)
     embedding_provider = build_embedding_provider(settings)
@@ -44,6 +45,7 @@ async def build_knowledge_composition(
         rag_validator=rag_validator,
         contextual_embeddings_enabled=settings.contextual_embeddings_enabled,
         llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
     )
 
     return KnowledgeComposition(

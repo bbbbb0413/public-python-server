@@ -17,6 +17,7 @@ class SemanticCacheHit:
 
 INDEX_NAME = "sem_cache_idx"
 KEY_PREFIX = "sem:cache:"
+INVALIDATE_BATCH_SIZE = 100
 INDEX_ALREADY_EXISTS_MESSAGE = "Index already exists"
 _TAG_ESCAPE_PATTERN = re.compile(r"[,.<>{}\[\]\"':;!@#$%^&*()\-+=~| ]")
 
@@ -121,6 +122,20 @@ class RedisSemanticCacheAdapter:
             },
         )
         await self._redis.expire(key, ttl_seconds)
+
+    async def invalidate_all(self, prefix: str = KEY_PREFIX) -> int:
+        deleted_count = 0
+        batch: list[Any] = []
+        async for key in self._redis.scan_iter(match=f"{prefix}*"):
+            batch.append(key)
+            if len(batch) >= INVALIDATE_BATCH_SIZE:
+                deleted = await self._redis.delete(*batch)
+                deleted_count += deleted if isinstance(deleted, int) else len(batch)
+                batch.clear()
+        if batch:
+            deleted = await self._redis.delete(*batch)
+            deleted_count += deleted if isinstance(deleted, int) else len(batch)
+        return deleted_count
 
     @staticmethod
     def _parse_knn_reply(reply: object) -> tuple[str, float] | None:

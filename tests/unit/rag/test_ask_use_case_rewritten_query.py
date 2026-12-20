@@ -294,7 +294,7 @@ async def test_ask_use_case_passes_rewritten_question_to_critique_on_l1_cache_hi
 
 
 @pytest.mark.asyncio
-async def test_ask_use_case_passes_rewritten_question_to_critique_on_l2_semantic_cache_hit(
+async def test_ask_use_case_bypasses_l2_semantic_cache_and_passes_rewritten_question_to_critique(
     mock_llm_gateway: MagicMock,
     mock_hybrid_search: AsyncMock,
     mock_get_active_prompt: AsyncMock,
@@ -304,6 +304,9 @@ async def test_ask_use_case_passes_rewritten_question_to_critique_on_l2_semantic
     mock_session_repo: AsyncMock,
     mock_query_rewriter: AsyncMock,
 ) -> None:
+    """SPEC-138: 다중 턴 후속 질문은 L2 시맨틱 캐시를 우회해 LLM 생성 경로를 타며
+    재작성된 검색어를 비평 생성기에 전달한다.
+    """
     mock_query_rewriter.is_follow_up.return_value = True
     mock_query_rewriter.rewrite.return_value = "산업안전보건법 적용 대상"
     mock_llm_cache.get.return_value = None
@@ -348,12 +351,14 @@ async def test_ask_use_case_passes_rewritten_question_to_critique_on_l2_semantic
     results = [chunk async for chunk in use_case.execute(command)]
 
     expected_chunks = mock_hybrid_search.execute.return_value.chunks
+    mock_semantic_cache.find_similar.assert_not_called()
+    mock_semantic_cache.store.assert_not_called()
+    mock_llm_gateway.stream.assert_called_once()
     mock_critique_generator.generate.assert_awaited_once_with(
-        "산업안전보건법 적용 대상", "L2 시맨틱 캐시된 답변입니다.", expected_chunks, "default"
+        "산업안전보건법 적용 대상", "답변입니다.", expected_chunks, "default"
     )
     assert call_order == [
         ("progress", {"iteration": 0, "phase": "critiquing"}),
         ("generate", "산업안전보건법 적용 대상"),
     ]
     assert json.loads(results[-1][len("__CONFIDENCE:") :]) == {"confidence": 0.89, "missing": []}
-    mock_llm_gateway.stream.assert_not_called()

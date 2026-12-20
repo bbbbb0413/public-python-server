@@ -199,13 +199,11 @@ async def test_ac1_session_loaded_follow_up_passes_rewritten_question_to_critiqu
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("cache_level", ["l1", "l2"])
-async def test_ac2_ac3_consumer_cache_hit_follow_up_progress_order_and_rewritten_critique(
-    cache_level: str,
-) -> None:
-    """수용 기준 2 & 3 보강: L1/L2 캐시 적중 후속 질문이 Consumer + 실제 AskUseCase로 처리될 때
+async def test_ac2_ac3_consumer_cache_hit_follow_up_progress_order_and_rewritten_critique() -> None:
+    """수용 기준 2 & 3 보강: L1 캐시 적중 후속 질문이 Consumer + 실제 AskUseCase로 처리될 때
     search_question 비평 전달과 searching -> searching(rewrittenQuery) -> generating -> critiquing
     순서 및 token < critiquing < done 순서를 보장한다.
+    (SPEC-138에 따라 다중 턴 후속 질문은 L2 시맨틱 캐시를 우회하므로 L1 캐시 적중 경로로 검증한다.)
     """
     redis_mock = MagicMock(spec=Redis)
     redis_mock.xadd = AsyncMock()
@@ -219,15 +217,11 @@ async def test_ac2_ac3_consumer_cache_hit_follow_up_progress_order_and_rewritten
 
     mock_llm_gateway = _make_llm_gateway(["호출되면 안 됨"])
     mock_llm_cache = AsyncMock(
-        get=AsyncMock(return_value="L1 캐시 답변입니다." if cache_level == "l1" else None),
+        get=AsyncMock(return_value="L1 캐시 답변입니다."),
         set_with_ttl=AsyncMock(),
     )
     mock_semantic_cache = AsyncMock(
-        find_similar=AsyncMock(
-            return_value=SemanticCacheHit(answer="L2 시맨틱 캐시 답변입니다.", score=0.95)
-            if cache_level == "l2"
-            else None
-        ),
+        find_similar=AsyncMock(return_value=None),
         store=AsyncMock(),
     )
 
@@ -254,7 +248,7 @@ async def test_ac2_ac3_consumer_cache_hit_follow_up_progress_order_and_rewritten
         get_active_prompt=_make_prompt_service(),
         llm_cache=mock_llm_cache,
         semantic_cache=mock_semantic_cache,
-        settings=_make_settings(semantic_cache_enabled=(cache_level == "l2")),
+        settings=_make_settings(semantic_cache_enabled=False),
         rag_validator=RagContentValidator(),
         secret_pii_scanner=SecretPiiScanner(),
         session_repo=session_repo_mock,
@@ -270,20 +264,17 @@ async def test_ac2_ac3_consumer_cache_hit_follow_up_progress_order_and_rewritten
 
     await consumer._process(
         AskRequestedMessage(
-            job_id=f"job-cache-{cache_level}",
+            job_id="job-cache-l1",
             user_id="user-1",
             session_id=initial_session.get_session_id(),
             question="그 법률 적용 대상은?",
         )
     )
 
-    expected_answer = (
-        "L1 캐시 답변입니다." if cache_level == "l1" else "L2 시맨틱 캐시 답변입니다."
-    )
     mock_llm_gateway.stream.assert_not_called()
     mock_critique.generate.assert_awaited_once_with(
         "산업안전보건법 적용 대상",
-        expected_answer,
+        "L1 캐시 답변입니다.",
         [chunk],
         "default",
     )
@@ -319,6 +310,107 @@ async def test_ac2_ac3_consumer_cache_hit_follow_up_progress_order_and_rewritten
     updated_session = session_repo_mock.update.await_args.args[0]
     assert updated_session.turns[-1].rewritten_query == "산업안전보건법 적용 대상"
     assert updated_session.turns[-1].confidence == 0.93
+
+
+@pytest.mark.asyncio
+async def test_ac2_ac3_consumer_single_turn_l2_semantic_cache_hit_progress_order() -> None:
+    """수용 기준 2 & 3 보강: 단일 턴 L2 시맨틱 캐시 적중 시 Consumer + 실제 AskUseCase가
+    searching -> generating -> critiquing 순서와 token < critiquing < done 순서를 보장한다.
+    """
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    chunk = _make_chunk()
+    mock_hybrid_search = AsyncMock(spec=HybridSearchUseCase)
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[chunk], query_embedding=[0.1, 0.2]
+    )
+
+    mock_llm_gateway = _make_llm_gateway(["호출되면 안 됨"])
+    mock_llm_cache = AsyncMock(
+        get=AsyncMock(return_value=None),
+        set_with_ttl=AsyncMock(),
+    )
+    mock_semantic_cache = AsyncMock(
+        find_similar=AsyncMock(
+            return_value=SemanticCacheHit(answer="L2 시맨틱 캐시 답변입니다.", score=0.95)
+        ),
+        store=AsyncMock(),
+    )
+
+    mock_rewriter = AsyncMock(spec=ConversationalQueryRewriter)
+    mock_rewriter.is_follow_up.return_value = False
+
+    mock_critique = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.93
+    )
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock()
+
+    ask_use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=_make_prompt_service(),
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=_make_settings(semantic_cache_enabled=True),
+        rag_validator=RagContentValidator(),
+        secret_pii_scanner=SecretPiiScanner(),
+        session_repo=session_repo_mock,
+        query_rewriter=mock_rewriter,
+        critique_generator=mock_critique,
+    )
+
+    consumer = AskRequestedConsumer(
+        "localhost:9092",
+        redis_mock,
+        _make_composition(ask_use_case, session_repo_mock),
+    )
+
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="job-cache-l2-single",
+            user_id="user-1",
+            question="산업안전보건법 적용 대상은?",
+        )
+    )
+
+    mock_llm_gateway.stream.assert_not_called()
+    mock_critique.generate.assert_awaited_once_with(
+        "산업안전보건법 적용 대상은?",
+        "L2 시맨틱 캐시 답변입니다.",
+        [chunk],
+        "default",
+    )
+
+    all_events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    progress_payloads = [
+        json.loads(event["data"]) for event in all_events if event.get("type") == "progress"
+    ]
+    assert progress_payloads == [
+        {"iteration": 0, "phase": "searching"},
+        {"iteration": 0, "phase": "generating"},
+        {"iteration": 0, "phase": "critiquing"},
+    ]
+
+    last_token_idx = max(i for i, e in enumerate(all_events) if e.get("type") == "token")
+    critiquing_idx = next(
+        i
+        for i, e in enumerate(all_events)
+        if e.get("type") == "progress" and json.loads(e["data"]).get("phase") == "critiquing"
+    )
+    done_idx = next(i for i, e in enumerate(all_events) if e.get("type") == "done")
+    assert last_token_idx < critiquing_idx < done_idx
+
+    done_data = json.loads(all_events[done_idx]["data"])
+    assert done_data == {
+        "confidence": 0.93,
+        "missing": [],
+    }
 
 
 @pytest.mark.asyncio
