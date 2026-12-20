@@ -50,6 +50,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         settings, app.state.mongo_db, redis_client, redis_cb_client
     )
     app.state.llm_cache = rag_composition.llm_cache
+    app.state.semantic_cache = rag_composition.semantic_cache
     ask_requested_consumer = AskRequestedConsumer(
         settings.kafka_brokers, redis_client, rag_composition
     )
@@ -57,7 +58,10 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     app.state.ask_requested_consumer = ask_requested_consumer
 
     knowledge_composition = await build_knowledge_composition(
-        settings, app.state.mongo_db, llm_cache=rag_composition.llm_cache
+        settings,
+        app.state.mongo_db,
+        llm_cache=rag_composition.llm_cache,
+        semantic_cache=rag_composition.semantic_cache,
     )
     app.state.vector_store = knowledge_composition.vector_store
     app.state.ingest_use_case = knowledge_composition.ingest_use_case

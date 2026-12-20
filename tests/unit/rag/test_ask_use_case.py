@@ -28,7 +28,7 @@ from ai_service.rag.infrastructure.cache.redis_semantic_cache_adapter import (
     SemanticCacheHit,
 )
 from ai_service.rag.repository import ConversationSessionRepository
-from ai_service.rag.schemas import Critique
+from ai_service.rag.schemas import ConversationSession, Critique
 
 
 def _make_prompt_template(name: str = "rag-qa-system") -> PromptTemplate:
@@ -2011,4 +2011,374 @@ async def test_ask_use_case_isolates_is_cancelled_callback_exception(
 
     assert "".join(results[1:-1]) == "테스트 답변입니다."
     assert any(record.levelname == "WARNING" for record in caplog.records)
+    mock_llm_cache.set_with_ttl.assert_awaited_once()
+
+
+def test_build_semantic_cache_scope_deterministic_and_isolates_dimensions() -> None:
+    chunk_a = _make_chunk(document_id="doc-1", chunk_index=0, text="환불 기한은 7일입니다.")
+    chunk_b = _make_chunk(document_id="doc-2", chunk_index=1, text="배송비는 무료입니다.")
+
+    scope_ab = AskUseCase._build_semantic_cache_scope(
+        [chunk_a, chunk_b],
+        tenant="default",
+        user_id="user-a",
+        prompt_fingerprint="fp-v1",
+    )
+    scope_ba = AskUseCase._build_semantic_cache_scope(
+        [chunk_b, chunk_a],
+        tenant="default",
+        user_id="user-a",
+        prompt_fingerprint="fp-v1",
+    )
+
+    assert scope_ab == scope_ba
+    assert scope_ab.startswith("default_")
+    assert len(scope_ab.removeprefix("default_")) == 24
+
+    # 테넌트 변경
+    diff_tenant = AskUseCase._build_semantic_cache_scope(
+        [chunk_a, chunk_b],
+        tenant="org-1",
+        user_id="user-a",
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_tenant.startswith("org-1_")
+    assert diff_tenant != scope_ab
+
+    # 사용자 변경
+    diff_user = AskUseCase._build_semantic_cache_scope(
+        [chunk_a, chunk_b],
+        tenant="default",
+        user_id="user-b",
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_user != scope_ab
+
+    # 익명 사용자(None)
+    anon_user = AskUseCase._build_semantic_cache_scope(
+        [chunk_a, chunk_b],
+        tenant="default",
+        user_id=None,
+        prompt_fingerprint="fp-v1",
+    )
+    assert anon_user != scope_ab
+
+    # 프롬프트 지문 변경
+    diff_prompt = AskUseCase._build_semantic_cache_scope(
+        [chunk_a, chunk_b],
+        tenant="default",
+        user_id="user-a",
+        prompt_fingerprint="fp-v2",
+    )
+    assert diff_prompt != scope_ab
+
+    # 청크 본문 변경 (동일 document_id·chunk_index 재색인)
+    updated_chunk_a = _make_chunk(
+        document_id="doc-1", chunk_index=0, text="환불 기한은 14일입니다."
+    )
+    diff_chunk_text = AskUseCase._build_semantic_cache_scope(
+        [updated_chunk_a, chunk_b],
+        tenant="default",
+        user_id="user-a",
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_chunk_text != scope_ab
+
+    # parent_text 변경
+    parent_chunk_a = _make_chunk(
+        document_id="doc-1",
+        chunk_index=0,
+        text="환불 기한은 7일입니다.",
+        parent_text="확장된 부모 문맥 본문",
+    )
+    diff_parent_text = AskUseCase._build_semantic_cache_scope(
+        [parent_chunk_a, chunk_b],
+        tenant="default",
+        user_id="user-a",
+        prompt_fingerprint="fp-v1",
+    )
+    assert diff_parent_text != scope_ab
+
+    # 빈 청크 vs 청크 존재
+    empty_scope = AskUseCase._build_semantic_cache_scope(
+        [],
+        tenant="default",
+        user_id="user-a",
+        prompt_fingerprint="fp-v1",
+    )
+    assert empty_scope != scope_ab
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_semantic_cache_isolates_user_prompt_tenant_and_chunks(
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunk_v1 = _make_chunk(document_id="doc-1", chunk_index=0, text="환불 기한 7일")
+    chunk_v2 = _make_chunk(document_id="doc-1", chunk_index=0, text="환불 기한 14일")
+
+    prompt_user_a_v1 = PromptTemplate.create(
+        "rag-qa-system",
+        "User A v1: {{context}} {{currentDate}}",
+        ["context", "currentDate"],
+        user_id="user-a",
+    )
+    prompt_user_a_v2 = PromptTemplate.create(
+        "rag-qa-system",
+        "User A v2: {{context}} {{currentDate}}",
+        ["context", "currentDate"],
+        version=2,
+        user_id="user-a",
+    )
+    prompt_global = _make_prompt_template()
+
+    # 스코프별 인메모리 시맨틱 캐시
+    semantic_store: dict[str, str] = {}
+    queried_scopes: list[str] = []
+    stored_scopes: list[str] = []
+
+    semantic_cache = AsyncMock()
+
+    async def fake_find_similar(
+        _embedding: list[float], _threshold: float, tenant_scope: str
+    ) -> SemanticCacheHit | None:
+        queried_scopes.append(tenant_scope)
+        answer = semantic_store.get(tenant_scope)
+        if answer is None:
+            return None
+        return SemanticCacheHit(answer=answer, score=0.96)
+
+    async def fake_store(
+        _embedding: list[float],
+        _question: str,
+        answer: str,
+        _ttl: int,
+        tenant_scope: str,
+    ) -> None:
+        stored_scopes.append(tenant_scope)
+        semantic_store[tenant_scope] = answer
+
+    semantic_cache.find_similar.side_effect = fake_find_similar
+    semantic_cache.store.side_effect = fake_store
+
+    llm_answers = iter(
+        [
+            "user-a v1 답변",
+            "user-b 기본 프롬프트 답변",
+            "user-a v2 답변",
+            "user-a 재색인 답변",
+            "user-a 다른 테넌트 답변",
+            "user-a 빈 청크 답변",
+        ]
+    )
+    llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    def _stream(_command) -> AsyncIterator[str]:
+        ans = next(llm_answers)
+
+        async def _gen() -> AsyncIterator[str]:
+            yield ans
+
+        return _gen()
+
+    llm_gateway.stream.side_effect = _stream
+
+    cfg = Settings(
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    async def _run(
+        question: str,
+        *,
+        chunks: list[SimilaritySearchResult],
+        prompt: PromptTemplate,
+        user_id: str | None,
+        tenant: str = "default",
+    ) -> str:
+        mock_hybrid_search.execute.return_value = HybridSearchResult(
+            chunks=chunks, query_embedding=[0.1, 0.2]
+        )
+        mock_get_active_prompt.execute.return_value = prompt
+        items = [
+            item
+            async for item in use_case.execute(
+                AskCommand(question=question, user_id=user_id, tenant=tenant)
+            )
+        ]
+        return "".join(i for i in items if not i.startswith("__"))
+
+    # 1. 사용자 A (개인 프롬프트 v1) 첫 질문 -> 미스 & 저장
+    ans1 = await _run("환불 알려줘", chunks=[chunk_v1], prompt=prompt_user_a_v1, user_id="user-a")
+    assert ans1 == "user-a v1 답변"
+
+    # 2. 동일 사용자 A · 동일 프롬프트 · 동일 청크 -> 유사 질문 적중
+    ans1_hit = await _run(
+        "환불 기간이 궁금해요", chunks=[chunk_v1], prompt=prompt_user_a_v1, user_id="user-a"
+    )
+    assert ans1_hit == "user-a v1 답변"
+    assert queried_scopes[0] == stored_scopes[0] == queried_scopes[1]
+
+    # 3. 사용자 B (전역 프롬프트) -> 스코프 달라 미스
+    ans2 = await _run("환불 알려줘", chunks=[chunk_v1], prompt=prompt_global, user_id="user-b")
+    assert ans2 == "user-b 기본 프롬프트 답변"
+    assert queried_scopes[2] != queried_scopes[0]
+
+    # 4. 사용자 A 프롬프트 v2 변경 -> 스코프 달라 미스
+    ans3 = await _run("환불 알려줘", chunks=[chunk_v1], prompt=prompt_user_a_v2, user_id="user-a")
+    assert ans3 == "user-a v2 답변"
+    assert queried_scopes[3] != queried_scopes[0]
+
+    # 5. 사용자 A 청크 본문 재색인 변경 -> 스코프 달라 미스
+    ans4 = await _run("환불 알려줘", chunks=[chunk_v2], prompt=prompt_user_a_v1, user_id="user-a")
+    assert ans4 == "user-a 재색인 답변"
+    assert queried_scopes[4] != queried_scopes[0]
+
+    # 6. 사용자 A 테넌트 변경 -> 스코프 달라 미스
+    ans5 = await _run(
+        "환불 알려줘",
+        chunks=[chunk_v1],
+        prompt=prompt_user_a_v1,
+        user_id="user-a",
+        tenant="org-2",
+    )
+    assert ans5 == "user-a 다른 테넌트 답변"
+    assert queried_scopes[5].startswith("org-2_")
+    assert queried_scopes[5] != queried_scopes[0]
+
+    # 7. 사용자 A 빈 청크 -> 스코프 달라 미스
+    ans6 = await _run("환불 알려줘", chunks=[], prompt=prompt_user_a_v1, user_id="user-a")
+    assert ans6 == "user-a 빈 청크 답변"
+    assert queried_scopes[6] != queried_scopes[0]
+
+    # 저장된 스코프 6개가 모두 서로 달라야 함
+    assert len(set(stored_scopes)) == 6
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_bypasses_semantic_cache_when_conversation_history_provided(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+        answer="반환되면 안 되는 시맨틱 캐시 답변", score=0.99
+    )
+
+    cfg = Settings(
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    cmd = AskCommand(
+        question="자세히 알려줘",
+        conversation_history=[
+            {"role": "user", "content": "환불 정책이 뭐야?"},
+            {"role": "assistant", "content": "7일 이내 환불 가능합니다."},
+        ],
+    )
+    results = [item async for item in use_case.execute(cmd)]
+    answer = "".join(i for i in results if not i.startswith("__"))
+
+    assert answer == "테스트 답변입니다."
+    mock_semantic_cache.find_similar.assert_not_called()
+    mock_semantic_cache.store.assert_not_called()
+    mock_llm_cache.set_with_ttl.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_bypasses_semantic_cache_when_history_restored_from_session(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    session = ConversationSession.create("user-1", "환불 정책").append_turn(
+        user_content="환불 정책이 뭐야?",
+        assistant_content="7일 이내 환불 가능합니다.",
+    )
+    mock_session_repo.find_by_id.return_value = session
+    mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+        answer="반환되면 안 되는 시맨틱 캐시 답변", score=0.99
+    )
+
+    cfg = Settings(
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    cmd = AskCommand(
+        question="조건이 뭐야?",
+        user_id="user-1",
+        session_id=session.get_session_id(),
+    )
+    results = [item async for item in use_case.execute(cmd)]
+    answer = "".join(i for i in results if not i.startswith("__"))
+
+    assert answer == "테스트 답변입니다."
+    mock_semantic_cache.find_similar.assert_not_called()
+    mock_semantic_cache.store.assert_not_called()
     mock_llm_cache.set_with_ttl.assert_awaited_once()

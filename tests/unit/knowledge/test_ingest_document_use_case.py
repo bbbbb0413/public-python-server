@@ -887,4 +887,140 @@ async def test_rollback_and_status_update_errors_both_preserve_original_exceptio
     assert len(warning_records) == 2
 
 
+@pytest.mark.asyncio
+async def test_ingest_document_invalidates_both_llm_and_semantic_cache_on_success(
+    mock_dependencies,
+):
+    llm_cache = AsyncMock()
+    llm_cache.invalidate_all.return_value = 3
+    semantic_cache = AsyncMock()
+    semantic_cache.invalidate_all.return_value = 5
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    command = IngestDocumentCommand(
+        file_name="new_doc.txt",
+        mime_type="text/plain",
+        content=b"New document content.",
+    )
+
+    result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    llm_cache.invalidate_all.assert_awaited_once()
+    semantic_cache.invalidate_all.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_does_not_invalidate_either_cache_on_failure(mock_dependencies):
+    llm_cache = AsyncMock()
+    semantic_cache = AsyncMock()
+    mock_dependencies["vector_store"].upsert = AsyncMock(
+        side_effect=RuntimeError("Qdrant unavailable")
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    command = IngestDocumentCommand(
+        file_name="fail_doc.txt",
+        mime_type="text/plain",
+        content=b"Document content.",
+    )
+
+    with pytest.raises(RuntimeError, match="Qdrant unavailable"):
+        await use_case.execute(command)
+
+    llm_cache.invalidate_all.assert_not_called()
+    semantic_cache.invalidate_all.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_isolates_llm_cache_error_and_still_invalidates_semantic_cache(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    llm_cache = AsyncMock()
+    llm_cache.invalidate_all.side_effect = ConnectionError("LLM Redis down")
+    semantic_cache = AsyncMock()
+    semantic_cache.invalidate_all.return_value = 2
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    command = IngestDocumentCommand(
+        file_name="llm_cache_fail.txt",
+        mime_type="text/plain",
+        content=b"Document content.",
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    llm_cache.invalidate_all.assert_awaited_once()
+    semantic_cache.invalidate_all.assert_awaited_once()
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_isolates_semantic_cache_error_and_still_succeeds(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    llm_cache = AsyncMock()
+    llm_cache.invalidate_all.return_value = 4
+    semantic_cache = AsyncMock()
+    semantic_cache.invalidate_all.side_effect = ConnectionError("Semantic Redis down")
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    command = IngestDocumentCommand(
+        file_name="semantic_cache_fail.txt",
+        mime_type="text/plain",
+        content=b"Document content.",
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    llm_cache.invalidate_all.assert_awaited_once()
+    semantic_cache.invalidate_all.assert_awaited_once()
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
 
