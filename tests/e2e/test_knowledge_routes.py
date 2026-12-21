@@ -2,6 +2,7 @@ from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
+from bson import ObjectId
 from httpx import ASGITransport, AsyncClient
 
 from ai_service.core.config import Settings, get_settings
@@ -14,6 +15,7 @@ from ai_service.knowledge.dependencies import (
     get_vector_store,
 )
 from ai_service.knowledge.repository import DocumentRepository, QdrantVectorAdapter
+from ai_service.knowledge.router import build_content_disposition
 from ai_service.knowledge.schemas import Document, IngestDocumentCommand
 from ai_service.main import app
 
@@ -512,3 +514,234 @@ async def test_delete_document_succeeds_when_semantic_cache_is_none() -> None:
     vector_store_mock.delete_by_document_id.assert_awaited_once_with("doc-del-sem-none")
     repo_mock.remove.assert_awaited_once_with("doc-del-sem-none")
     llm_cache_mock.invalidate_all.assert_awaited_once()
+
+
+def _assert_gateway_safe_content_disposition(header: str) -> None:
+    """public-server 게이트웨이 resolveContentDisposition 안전 규칙과 latin-1 호환성을 검증한다."""
+    header.encode("latin-1")
+    assert "\r" not in header
+    assert "\n" not in header
+    assert ".." not in header
+    assert "/" not in header
+    assert "\\" not in header
+    assert not any(ord(ch) <= 31 or ord(ch) == 127 for ch in header)
+    assert header.startswith('inline; filename="')
+    assert "; filename*=UTF-8''" in header
+
+
+def _empty_async_cursor():
+    async def _gen():
+        return
+        yield  # pragma: no cover
+
+    return _gen()
+
+
+@pytest.mark.parametrize(
+    ("file_name", "expected_ascii", "expected_encoded_suffix"),
+    [
+        ("인사규정.pdf", "document.pdf", "%EC%9D%B8%EC%82%AC%EA%B7%9C%EC%A0%95.pdf"),
+        ("2026 인사 규정.md", "2026.md", "2026%20%EC%9D%B8%EC%82%AC%20%EA%B7%9C%EC%A0%95.md"),
+        ("sample.txt", "sample.txt", "sample.txt"),
+        ("guide-v1.txt", "guide-v1.txt", "guide-v1.txt"),
+        ("한글파일", "document", "%ED%95%9C%EA%B8%80%ED%8C%8C%EC%9D%BC"),
+        ('../secret/"evil"\r\n.txt', "evil.txt", "evil.txt"),
+        ('../secret/"report"\r\n.txt', "report.txt", "report.txt"),
+        ("  \r\n ", "document", "document"),
+        ("../..", "document", "document"),
+        ("a.한글.b.txt", "a.b.txt", "a.%ED%95%9C%EA%B8%80.b.txt"),
+    ],
+)
+def test_build_content_disposition_formats_and_sanitizes(
+    file_name: str, expected_ascii: str, expected_encoded_suffix: str
+) -> None:
+    header = build_content_disposition(file_name)
+
+    _assert_gateway_safe_content_disposition(header)
+    expected = (
+        f'inline; filename="{expected_ascii}"; '
+        f"filename*=UTF-8''{expected_encoded_suffix}"
+    )
+    assert header == expected
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("file_name", "mime_type", "payload", "expected_ascii", "expected_encoded"),
+    [
+        (
+            "인사규정.pdf",
+            "application/pdf",
+            b"%PDF-1.4 sample",
+            "document.pdf",
+            "%EC%9D%B8%EC%82%AC%EA%B7%9C%EC%A0%95.pdf",
+        ),
+        (
+            "2026 사내 규정 (최종).md",
+            "text/markdown",
+            b"# 2026 policy",
+            "2026.md",
+            "2026%20%EC%82%AC%EB%82%B4%20%EA%B7%9C%EC%A0%95%20%28%EC%B5%9C%EC%A2%85%29.md",
+        ),
+        (
+            "sample.txt",
+            "text/plain",
+            b"plain text",
+            "sample.txt",
+            "sample.txt",
+        ),
+        (
+            "guide-v1.txt",
+            "text/plain",
+            b"guide body",
+            "guide-v1.txt",
+            "guide-v1.txt",
+        ),
+        (
+            '../secret/"bad"\r\n.txt',
+            "text/plain",
+            b"sanitized content",
+            "bad.txt",
+            "bad.txt",
+        ),
+        (
+            "  \r\n ",
+            "application/octet-stream",
+            b"\x00\x01\x02",
+            "document",
+            "document",
+        ),
+    ],
+)
+async def test_get_document_file_returns_rfc5987_safe_header_and_binary(
+    file_name: str,
+    mime_type: str,
+    payload: bytes,
+    expected_ascii: str,
+    expected_encoded: str,
+) -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    repo_mock.get_original_file = AsyncMock(return_value=(payload, file_name, mime_type))
+
+    app.dependency_overrides[get_document_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/knowledge/documents/doc-file-1/file")
+
+    assert response.status_code == 200
+    assert response.content == payload
+    assert response.headers["content-type"].startswith(mime_type)
+    content_disposition = response.headers["content-disposition"]
+    _assert_gateway_safe_content_disposition(content_disposition)
+    assert f'filename="{expected_ascii}"' in content_disposition
+    assert f"filename*=UTF-8''{expected_encoded}" in content_disposition
+    repo_mock.get_original_file.assert_awaited_once_with("doc-file-1")
+
+
+@pytest.mark.asyncio
+async def test_get_document_file_returns_404_when_original_file_missing() -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    repo_mock.get_original_file = AsyncMock(return_value=None)
+
+    app.dependency_overrides[get_document_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/knowledge/documents/doc-missing/file")
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "원본 파일을 찾을 수 없습니다: doc-missing"
+
+
+@pytest.mark.asyncio
+async def test_delete_document_with_real_repo_invalid_object_id_skips_cache_invalidation() -> None:
+    repo = DocumentRepository.__new__(DocumentRepository)
+    repo._collection = MagicMock()
+    repo._collection.delete_one = AsyncMock()
+    repo._gridfs = MagicMock()
+    repo._gridfs.find = MagicMock()
+    repo._gridfs.delete = AsyncMock()
+
+    vector_store_mock = MagicMock(spec=QdrantVectorAdapter)
+    vector_store_mock.delete_by_document_id = AsyncMock()
+    llm_cache_mock = AsyncMock()
+    semantic_cache_mock = AsyncMock()
+
+    app.dependency_overrides[get_document_repository] = lambda: repo
+    app.dependency_overrides[get_vector_store] = lambda: vector_store_mock
+    app.dependency_overrides[get_llm_cache] = lambda: llm_cache_mock
+    app.dependency_overrides[get_semantic_cache] = lambda: semantic_cache_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.delete("/knowledge/documents/invalid-doc-id")
+
+    assert response.status_code == 204
+    vector_store_mock.delete_by_document_id.assert_awaited_once_with("invalid-doc-id")
+    repo._gridfs.find.assert_not_called()
+    repo._collection.delete_one.assert_not_called()
+    llm_cache_mock.invalidate_all.assert_not_called()
+    semantic_cache_mock.invalidate_all.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_document_with_real_repo_missing_object_id_skips_cache_invalidation() -> None:
+    missing_oid = str(ObjectId())
+    repo = DocumentRepository.__new__(DocumentRepository)
+    repo._collection = MagicMock()
+    repo._collection.delete_one = AsyncMock(return_value=MagicMock(deleted_count=0))
+    repo._gridfs = MagicMock()
+    repo._gridfs.find = MagicMock(return_value=_empty_async_cursor())
+    repo._gridfs.delete = AsyncMock()
+
+    vector_store_mock = MagicMock(spec=QdrantVectorAdapter)
+    vector_store_mock.delete_by_document_id = AsyncMock()
+    llm_cache_mock = AsyncMock()
+    semantic_cache_mock = AsyncMock()
+
+    app.dependency_overrides[get_document_repository] = lambda: repo
+    app.dependency_overrides[get_vector_store] = lambda: vector_store_mock
+    app.dependency_overrides[get_llm_cache] = lambda: llm_cache_mock
+    app.dependency_overrides[get_semantic_cache] = lambda: semantic_cache_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.delete(f"/knowledge/documents/{missing_oid}")
+
+    assert response.status_code == 204
+    vector_store_mock.delete_by_document_id.assert_awaited_once_with(missing_oid)
+    repo._collection.delete_one.assert_awaited_once_with({"_id": ObjectId(missing_oid)})
+    llm_cache_mock.invalidate_all.assert_not_called()
+    semantic_cache_mock.invalidate_all.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_delete_document_with_real_repo_existing_object_id_invalidates_both_caches() -> None:
+    existing_oid = str(ObjectId())
+    repo = DocumentRepository.__new__(DocumentRepository)
+    repo._collection = MagicMock()
+    repo._collection.delete_one = AsyncMock(return_value=MagicMock(deleted_count=1))
+    repo._gridfs = MagicMock()
+    repo._gridfs.find = MagicMock(return_value=_empty_async_cursor())
+    repo._gridfs.delete = AsyncMock()
+
+    vector_store_mock = MagicMock(spec=QdrantVectorAdapter)
+    vector_store_mock.delete_by_document_id = AsyncMock()
+    llm_cache_mock = AsyncMock()
+    semantic_cache_mock = AsyncMock()
+
+    app.dependency_overrides[get_document_repository] = lambda: repo
+    app.dependency_overrides[get_vector_store] = lambda: vector_store_mock
+    app.dependency_overrides[get_llm_cache] = lambda: llm_cache_mock
+    app.dependency_overrides[get_semantic_cache] = lambda: semantic_cache_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.delete(f"/knowledge/documents/{existing_oid}")
+
+    assert response.status_code == 204
+    vector_store_mock.delete_by_document_id.assert_awaited_once_with(existing_oid)
+    repo._collection.delete_one.assert_awaited_once_with({"_id": ObjectId(existing_oid)})
+    llm_cache_mock.invalidate_all.assert_awaited_once()
+    semantic_cache_mock.invalidate_all.assert_awaited_once()

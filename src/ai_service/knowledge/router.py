@@ -1,4 +1,6 @@
 import logging
+import re
+from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Response
 
@@ -13,6 +15,53 @@ from ai_service.knowledge.dependencies import (
 from ai_service.knowledge.schemas import ChunkOut, DocumentOut, IngestDocumentCommand
 
 logger = logging.getLogger(__name__)
+
+_CONTROL_AND_QUOTE_RE = re.compile(r'[\x00-\x1f\x7f"]')
+_PATH_SPLIT_RE = re.compile(r"[/\\]+")
+_MULTI_DOT_RE = re.compile(r"\.{2,}")
+_SAFE_ASCII_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
+_UNSAFE_ASCII_STEM_RE = re.compile(r"[^A-Za-z0-9._ -]+")
+_MULTI_SPACE_RE = re.compile(r" +")
+_MULTI_UNDERSCORE_RE = re.compile(r"_+")
+
+
+def _sanitize_file_name(raw: str) -> str:
+    segments = [seg for seg in _PATH_SPLIT_RE.split(raw) if seg]
+    base = segments[-1] if segments else ""
+    cleaned = _CONTROL_AND_QUOTE_RE.sub("", base)
+    cleaned = _MULTI_DOT_RE.sub(".", cleaned)
+    return cleaned.strip(" .")
+
+
+def _build_ascii_fallback(sanitized: str) -> str:
+    raw_stem = sanitized
+    safe_ext = ""
+    if "." in sanitized:
+        candidate_stem, candidate_ext = sanitized.rsplit(".", 1)
+        if _SAFE_ASCII_EXT_RE.fullmatch(candidate_ext):
+            raw_stem = candidate_stem
+            safe_ext = f".{candidate_ext}"
+
+    ascii_stem = _UNSAFE_ASCII_STEM_RE.sub("", raw_stem)
+    ascii_stem = _MULTI_SPACE_RE.sub(" ", ascii_stem)
+    ascii_stem = _MULTI_UNDERSCORE_RE.sub("_", ascii_stem)
+    ascii_stem = _MULTI_DOT_RE.sub(".", ascii_stem)
+    ascii_stem = ascii_stem.strip(" ._-")
+
+    if not ascii_stem:
+        ascii_stem = "document"
+
+    return f"{ascii_stem}{safe_ext}"
+
+
+def build_content_disposition(file_name: str, fallback_name: str = "document") -> str:
+    """RFC 5987 형식의 안전한 latin-1 호환 Content-Disposition 헤더 문자열을 생성한다."""
+    safe_fallback = _sanitize_file_name(fallback_name) or "document"
+    sanitized = _sanitize_file_name(file_name) or safe_fallback
+    ascii_fallback = _build_ascii_fallback(sanitized)
+    encoded = quote(sanitized, safe="-._~")
+    return f'inline; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
+
 
 router = APIRouter(
     prefix="/knowledge/documents", tags=["knowledge"], dependencies=[Depends(require_admin_api_key)]
@@ -48,7 +97,7 @@ async def get_document_file(document_id: str, repo: DocumentRepositoryDep) -> Re
     return Response(
         content=content,
         media_type=mime_type,
-        headers={"Content-Disposition": f'inline; filename="{file_name}"'},
+        headers={"Content-Disposition": build_content_disposition(file_name)},
     )
 
 
@@ -86,7 +135,9 @@ async def delete_document(
     semantic_cache: SemanticCacheDep,
 ) -> None:
     await vector_store.delete_by_document_id(document_id)
-    await repo.remove(document_id)
+    deleted = await repo.remove(document_id)
+    if deleted is False:
+        return
     if llm_cache is not None:
         try:
             await llm_cache.invalidate_all()
@@ -107,4 +158,4 @@ async def delete_document(
             )
 
 
-__all__ = ["router"]
+__all__ = ["build_content_disposition", "router"]
