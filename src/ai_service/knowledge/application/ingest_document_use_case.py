@@ -97,10 +97,12 @@ class IngestDocumentUseCase:
         command: IngestDocumentCommand,
         on_progress: Callable[[str, int], Awaitable[None]] | None = None,
     ) -> Document:
-        document: Document
+        existing: Document | None = None
         if command.document_id:
             existing = await self._document_repo.find_by_id(command.document_id)
-            document = existing or Document.create(command.file_name, command.mime_type)
+
+        if existing is not None:
+            document = existing
         else:
             document = Document.create(command.file_name, command.mime_type)
             document = await self._document_repo.persist(document)

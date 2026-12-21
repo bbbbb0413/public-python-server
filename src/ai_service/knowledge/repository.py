@@ -124,9 +124,15 @@ class DocumentRepository:
         )
         return document
 
-    async def remove(self, id: str) -> None:
+    async def remove(self, id: str) -> bool:
+        if not ObjectId.is_valid(id):
+            return False
         await self._delete_original_file(id)
-        await self._collection.delete_one({"_id": ObjectId(id)})
+        result = await self._collection.delete_one({"_id": ObjectId(id)})
+        deleted_count = getattr(result, "deleted_count", None)
+        if isinstance(deleted_count, int) and not isinstance(deleted_count, bool):
+            return deleted_count > 0
+        return True
 
     @staticmethod
     def _to_domain(record: dict[str, Any]) -> Document:

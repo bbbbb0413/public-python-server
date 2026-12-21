@@ -1023,4 +1023,33 @@ async def test_ingest_document_isolates_semantic_cache_error_and_still_succeeds(
     assert any(record.levelname == "WARNING" for record in caplog.records)
 
 
+@pytest.mark.asyncio
+async def test_ingest_document_use_case_persists_when_document_id_not_found(mock_dependencies):
+    mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=None)
+    use_case = _make_use_case(mock_dependencies)
+
+    command = IngestDocumentCommand(
+        document_id="missing-id",
+        file_name="fallback.txt",
+        mime_type="text/plain",
+        content=b"Content for missing document id fallback.",
+    )
+
+    result = await use_case.execute(command)
+
+    assert result.id == "doc-123"
+    assert result.status == "processed"
+    assert result.chunk_count > 0
+    mock_dependencies["doc_repo"].find_by_id.assert_awaited_once_with("missing-id")
+    mock_dependencies["doc_repo"].persist.assert_awaited_once()
+    mock_dependencies["doc_repo"].save_original_file.assert_awaited_once_with(
+        "doc-123", command.content, "fallback.txt", "text/plain"
+    )
+    mock_dependencies["vector_store"].upsert.assert_awaited_once()
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    updated_doc = mock_dependencies["doc_repo"].update.await_args[0][0]
+    assert updated_doc.id == "doc-123"
+    assert updated_doc.status == "processed"
+
+
 

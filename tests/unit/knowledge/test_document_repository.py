@@ -189,11 +189,57 @@ async def test_remove_deletes_all_original_file_revisions_and_document_record():
     mock_gridfs.delete = AsyncMock()
     repo._collection.delete_one = AsyncMock()
 
-    await repo.remove("507f1f77bcf86cd799439011")
+    deleted = await repo.remove("507f1f77bcf86cd799439011")
 
+    assert deleted is True
     mock_gridfs.find.assert_called_once_with({"filename": "507f1f77bcf86cd799439011"})
     assert [call.args[0] for call in mock_gridfs.delete.await_args_list] == ["rev-1", "rev-2"]
     repo._collection.delete_one.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_remove_returns_false_and_skips_storage_when_invalid_object_id() -> None:
+    repo, mock_gridfs = _make_repo()
+    mock_gridfs.find = MagicMock()
+    mock_gridfs.delete = AsyncMock()
+    repo._collection.delete_one = AsyncMock()
+
+    deleted = await repo.remove("not-an-object-id")
+
+    assert deleted is False
+    mock_gridfs.find.assert_not_called()
+    mock_gridfs.delete.assert_not_called()
+    repo._collection.delete_one.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_remove_returns_false_when_valid_object_id_not_found() -> None:
+    repo, mock_gridfs = _make_repo()
+    doc_id = str(ObjectId())
+    mock_gridfs.find = MagicMock(return_value=_empty_async_cursor())
+    mock_gridfs.delete = AsyncMock()
+    repo._collection.delete_one = AsyncMock(return_value=MagicMock(deleted_count=0))
+
+    deleted = await repo.remove(doc_id)
+
+    assert deleted is False
+    mock_gridfs.find.assert_called_once_with({"filename": doc_id})
+    repo._collection.delete_one.assert_awaited_once_with({"_id": ObjectId(doc_id)})
+
+
+@pytest.mark.asyncio
+async def test_remove_returns_true_when_valid_object_id_deleted() -> None:
+    repo, mock_gridfs = _make_repo()
+    doc_id = str(ObjectId())
+    mock_gridfs.find = MagicMock(return_value=_empty_async_cursor())
+    mock_gridfs.delete = AsyncMock()
+    repo._collection.delete_one = AsyncMock(return_value=MagicMock(deleted_count=1))
+
+    deleted = await repo.remove(doc_id)
+
+    assert deleted is True
+    mock_gridfs.find.assert_called_once_with({"filename": doc_id})
+    repo._collection.delete_one.assert_awaited_once_with({"_id": ObjectId(doc_id)})
 
 
 @pytest.mark.asyncio
