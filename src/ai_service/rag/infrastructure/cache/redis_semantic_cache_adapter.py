@@ -1,3 +1,4 @@
+import logging
 import re
 import struct
 import time
@@ -6,6 +7,8 @@ from dataclasses import dataclass
 from typing import Any, cast
 
 from redis.asyncio import Redis
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -19,11 +22,19 @@ INDEX_NAME = "sem_cache_idx"
 KEY_PREFIX = "sem:cache:"
 INVALIDATE_BATCH_SIZE = 100
 INDEX_ALREADY_EXISTS_MESSAGE = "Index already exists"
-_TAG_ESCAPE_PATTERN = re.compile(r"[,.<>{}\[\]\"':;!@#$%^&*()\-+=~| ]")
+_TAG_ESCAPE_PATTERN = re.compile(r"[,.<>{}\[\]\"':;!@#$%^&*()\-+=~|/\\ ]")
 
 
 def _escape_tag_value(value: str) -> str:
     return _TAG_ESCAPE_PATTERN.sub(lambda m: f"\\{m.group(0)}", value)
+
+
+def _decode_str(value: object) -> str | None:
+    if isinstance(value, bytes):
+        return value.decode("utf-8", errors="ignore")
+    if isinstance(value, str):
+        return value
+    return None
 
 
 class RedisSemanticCacheAdapter:
@@ -65,8 +76,83 @@ class RedisSemanticCacheAdapter:
             )
         except Exception as e:
             if INDEX_ALREADY_EXISTS_MESSAGE not in str(e):
+                self._index_ready = False
                 raise
+            try:
+                info = await cast(Any, self._redis).execute_command("FT.INFO", INDEX_NAME)
+            except Exception:
+                logger.warning(
+                    "시맨틱 캐시 기존 인덱스(%s) 스키마 조회(FT.INFO) 실패 — "
+                    "시맨틱 캐시를 비활성 상태로 유지합니다.",
+                    INDEX_NAME,
+                    exc_info=True,
+                )
+                self._index_ready = False
+                return
+            if not self._has_compatible_schema(info):
+                logger.warning(
+                    "시맨틱 캐시 기존 인덱스(%s) 스키마가 호환되지 않음 "
+                    "(tenant TAG 및 embedding VECTOR 필요) — "
+                    "기존 인덱스를 삭제하지 않고 시맨틱 캐시를 비활성 상태로 유지합니다.",
+                    INDEX_NAME,
+                )
+                self._index_ready = False
+                return
         self._index_ready = True
+
+    @staticmethod
+    def _has_compatible_schema(info: object) -> bool:
+        attributes: object = None
+        if isinstance(info, dict):
+            for key, value in info.items():
+                decoded_key = _decode_str(key)
+                if decoded_key is not None and decoded_key.lower() == "attributes":
+                    attributes = value
+                    break
+        elif isinstance(info, (list, tuple)):
+            for i in range(0, len(info) - 1, 2):
+                decoded_key = _decode_str(info[i])
+                if decoded_key is not None and decoded_key.lower() == "attributes":
+                    attributes = info[i + 1]
+                    break
+        else:
+            return False
+
+        if not isinstance(attributes, (list, tuple)):
+            return False
+
+        has_tenant_tag = False
+        has_embedding_vector = False
+        for entry in attributes:
+            fields: dict[str, str] = {}
+            if isinstance(entry, dict):
+                for key, value in entry.items():
+                    decoded_key = _decode_str(key)
+                    decoded_val = _decode_str(value)
+                    if decoded_key is not None and decoded_val is not None:
+                        fields[decoded_key.lower()] = decoded_val
+            elif isinstance(entry, (list, tuple)):
+                for i in range(0, len(entry) - 1, 2):
+                    decoded_key = _decode_str(entry[i])
+                    decoded_val = _decode_str(entry[i + 1])
+                    if decoded_key is not None and decoded_val is not None:
+                        fields[decoded_key.lower()] = decoded_val
+            else:
+                continue
+
+            field_name = fields.get("attribute") or fields.get("identifier")
+            field_type = fields.get("type")
+            if field_name is None or field_type is None:
+                continue
+
+            normalized_name = field_name.lower()
+            normalized_type = field_type.upper()
+            if normalized_name == "tenant" and normalized_type == "TAG":
+                has_tenant_tag = True
+            elif normalized_name == "embedding" and normalized_type == "VECTOR":
+                has_embedding_vector = True
+
+        return has_tenant_tag and has_embedding_vector
 
     async def find_similar(
         self, embedding: list[float], threshold: float, tenant: str

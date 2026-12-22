@@ -4,7 +4,7 @@ import json
 import logging
 from collections.abc import AsyncIterator
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, cast
 
 from ai_service.core.config import Settings
 from ai_service.knowledge.schemas import SimilaritySearchResult
@@ -148,7 +148,7 @@ class AskUseCase:
             conversation_history=conversation_history,
             prompt_fingerprint=prompt_fingerprint,
         )
-        cached = await self._llm_cache.get(cache_key)
+        cached = await self._get_llm_cache(cache_key)
         if cached:
             yield cached
             if chunks:
@@ -172,9 +172,7 @@ class AskUseCase:
                 user_id=command.user_id,
                 prompt_fingerprint=prompt_fingerprint,
             )
-            semantic_hit = await self._semantic_cache.find_similar(
-                query_embedding, self._semantic_threshold.get_value(), semantic_scope
-            )
+            semantic_hit = await self._find_semantic_cache(query_embedding, semantic_scope)
             if semantic_hit:
                 yield semantic_hit.answer
                 if chunks:
@@ -239,17 +237,18 @@ class AskUseCase:
 
         answer = "".join(collected)
         masked_answer = self._secret_pii_scanner.mask(answer)
-        await self._llm_cache.set_with_ttl(cache_key, masked_answer, self._cache_ttl)
+        await self._set_llm_cache(cache_key, masked_answer)
         if can_use_semantic_cache and semantic_scope is not None:
-            await self._semantic_cache.store(
+            await self._store_semantic_cache(
                 query_embedding,
                 command.question,
                 masked_answer,
-                self._semantic_cache_ttl,
                 semantic_scope,
             )
 
         if chunks:
+            if await self._check_cancelled(command.is_cancelled):
+                return
             yield await self._critique_meta(
                 search_question,
                 answer,
@@ -257,6 +256,53 @@ class AskUseCase:
                 tenant,
                 on_progress=command.on_progress,
             )
+
+    async def _get_llm_cache(self, cache_key: str) -> str | None:
+        try:
+            cached = await self._llm_cache.get(cache_key)
+            return cast(str | None, cached)
+        except Exception:
+            logger.warning("AskUseCase LLM 캐시 조회 실패 (캐시 미스로 폴백)", exc_info=True)
+            return None
+
+    async def _find_semantic_cache(
+        self,
+        query_embedding: list[float],
+        semantic_scope: str,
+    ) -> Any | None:
+        try:
+            return await self._semantic_cache.find_similar(
+                query_embedding,
+                self._semantic_threshold.get_value(),
+                semantic_scope,
+            )
+        except Exception:
+            logger.warning("AskUseCase 시맨틱 캐시 조회 실패 (캐시 미스로 폴백)", exc_info=True)
+            return None
+
+    async def _set_llm_cache(self, cache_key: str, masked_answer: str) -> None:
+        try:
+            await self._llm_cache.set_with_ttl(cache_key, masked_answer, self._cache_ttl)
+        except Exception:
+            logger.warning("AskUseCase LLM 캐시 저장 실패 (무시하고 계속 진행)", exc_info=True)
+
+    async def _store_semantic_cache(
+        self,
+        query_embedding: list[float],
+        question: str,
+        masked_answer: str,
+        semantic_scope: str,
+    ) -> None:
+        try:
+            await self._semantic_cache.store(
+                query_embedding,
+                question,
+                masked_answer,
+                self._semantic_cache_ttl,
+                semantic_scope,
+            )
+        except Exception:
+            logger.warning("AskUseCase 시맨틱 캐시 저장 실패 (무시하고 계속 진행)", exc_info=True)
 
     async def _critique_meta(
         self,
