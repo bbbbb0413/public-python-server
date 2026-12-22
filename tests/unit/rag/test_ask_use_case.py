@@ -1,3 +1,4 @@
+import asyncio
 import json
 from collections.abc import AsyncIterator
 from unittest.mock import AsyncMock, MagicMock
@@ -2382,3 +2383,437 @@ async def test_ask_use_case_bypasses_semantic_cache_when_history_restored_from_s
     mock_semantic_cache.find_similar.assert_not_called()
     mock_semantic_cache.store.assert_not_called()
     mock_llm_cache.set_with_ttl.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_falls_back_to_llm_when_llm_cache_get_fails(
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="환불 정책 문서")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    mock_llm_cache.get.side_effect = ConnectionError("redis connection lost")
+    mock_semantic_cache.find_similar.return_value = None
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.91
+    )
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    secret_question = "비밀질문-SENSITIVE-QUERY-1234"
+    with caplog.at_level("WARNING"):
+        results = [
+            item async for item in use_case.execute(AskCommand(question=secret_question))
+        ]
+
+    answer = "".join(r for r in results if not r.startswith("__"))
+    confidence_items = [r for r in results if r.startswith("__CONFIDENCE:")]
+
+    assert answer == "테스트 답변입니다."
+    assert len(confidence_items) == 1
+    assert json.loads(confidence_items[0].removeprefix("__CONFIDENCE:"))["confidence"] == 0.91
+    mock_semantic_cache.find_similar.assert_awaited_once()
+    mock_llm_gateway.stream.assert_called_once()
+    mock_llm_cache.set_with_ttl.assert_awaited_once()
+    mock_semantic_cache.store.assert_awaited_once()
+    mock_critique_generator.generate.assert_awaited_once()
+
+    warning_records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning_records) == 1
+    assert warning_records[0].exc_info is not None
+    assert secret_question not in warning_records[0].getMessage()
+    assert answer not in warning_records[0].getMessage()
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_falls_back_to_semantic_cache_hit_when_llm_cache_get_fails(
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="환불 정책 문서")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    mock_llm_cache.get.side_effect = ConnectionError("redis connection lost")
+    mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+        answer="시맨틱 캐시 폴백 답변", score=0.95
+    )
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.88
+    )
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    with caplog.at_level("WARNING"):
+        results = [item async for item in use_case.execute(AskCommand(question="환불 안내"))]
+
+    answer = "".join(r for r in results if not r.startswith("__"))
+    confidence_items = [r for r in results if r.startswith("__CONFIDENCE:")]
+
+    assert answer == "시맨틱 캐시 폴백 답변"
+    assert len(confidence_items) == 1
+    assert json.loads(confidence_items[0].removeprefix("__CONFIDENCE:"))["confidence"] == 0.88
+    mock_semantic_cache.find_similar.assert_awaited_once()
+    mock_llm_gateway.stream.assert_not_called()
+    assert any(r.levelname == "WARNING" for r in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_falls_back_to_llm_when_semantic_cache_find_similar_fails(
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    mock_semantic_cache.find_similar.side_effect = RuntimeError("WRONGTYPE / syntax error")
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.87
+    )
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    with caplog.at_level("WARNING"):
+        results = [item async for item in use_case.execute(AskCommand(question="단일 턴 질문"))]
+
+    answer = "".join(r for r in results if not r.startswith("__"))
+    confidence_items = [r for r in results if r.startswith("__CONFIDENCE:")]
+
+    assert answer == "테스트 답변입니다."
+    assert len(confidence_items) == 1
+    assert json.loads(confidence_items[0].removeprefix("__CONFIDENCE:"))["confidence"] == 0.87
+    mock_llm_gateway.stream.assert_called_once()
+    mock_llm_cache.set_with_ttl.assert_awaited_once()
+    mock_critique_generator.generate.assert_awaited_once()
+    warning_records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning_records) == 1
+    assert warning_records[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_isolates_llm_cache_set_failure_and_continues_downstream(
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    mock_llm_cache.set_with_ttl.side_effect = TimeoutError("redis set timeout")
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.9
+    )
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    with caplog.at_level("WARNING"):
+        results = [item async for item in use_case.execute(AskCommand(question="저장 실패 테스트"))]
+
+    answer = "".join(r for r in results if not r.startswith("__"))
+    confidence_items = [r for r in results if r.startswith("__CONFIDENCE:")]
+
+    assert answer == "테스트 답변입니다."
+    assert len(confidence_items) == 1
+    assert json.loads(confidence_items[0].removeprefix("__CONFIDENCE:"))["confidence"] == 0.9
+    mock_semantic_cache.store.assert_awaited_once()
+    mock_critique_generator.generate.assert_awaited_once()
+    warning_records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning_records) == 1
+    assert warning_records[0].exc_info is not None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("llm_set_fails", "semantic_store_fails", "expected_warnings"),
+    [
+        (False, True, 1),
+        (True, True, 2),
+    ],
+)
+async def test_ask_use_case_isolates_semantic_store_and_dual_cache_write_failures(
+    llm_set_fails: bool,
+    semantic_store_fails: bool,
+    expected_warnings: int,
+    caplog: pytest.LogCaptureFixture,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    if llm_set_fails:
+        mock_llm_cache.set_with_ttl.side_effect = ConnectionError("llm cache down")
+    if semantic_store_fails:
+        mock_semantic_cache.store.side_effect = RuntimeError("semantic store failed")
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.82
+    )
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    with caplog.at_level("WARNING"):
+        results = [item async for item in use_case.execute(AskCommand(question="동시 실패 테스트"))]
+
+    answer = "".join(r for r in results if not r.startswith("__"))
+    confidence_items = [r for r in results if r.startswith("__CONFIDENCE:")]
+
+    assert answer == "테스트 답변입니다."
+    assert len(confidence_items) == 1
+    assert json.loads(confidence_items[0].removeprefix("__CONFIDENCE:"))["confidence"] == 0.82
+    mock_llm_cache.set_with_ttl.assert_awaited_once()
+    mock_semantic_cache.store.assert_awaited_once()
+    mock_critique_generator.generate.assert_awaited_once()
+    warning_records = [r for r in caplog.records if r.levelname == "WARNING"]
+    assert len(warning_records) == expected_warnings
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "failing_stage",
+    ["llm_get", "semantic_find", "llm_set", "semantic_store"],
+)
+async def test_ask_use_case_propagates_cancelled_error_from_cache_calls(
+    failing_stage: str,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    if failing_stage == "llm_get":
+        mock_llm_cache.get.side_effect = asyncio.CancelledError()
+    elif failing_stage == "semantic_find":
+        mock_semantic_cache.find_similar.side_effect = asyncio.CancelledError()
+    elif failing_stage == "llm_set":
+        mock_llm_cache.set_with_ttl.side_effect = asyncio.CancelledError()
+    elif failing_stage == "semantic_store":
+        mock_semantic_cache.store.side_effect = asyncio.CancelledError()
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        _ = [item async for item in use_case.execute(AskCommand(question="취소 전파 테스트"))]
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_skips_critique_when_cancelled_during_cache_write(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    cancelled = False
+
+    async def cancel_during_set(_key: str, _value: str, _ttl: int) -> None:
+        nonlocal cancelled
+        cancelled = True
+
+    mock_llm_cache.set_with_ttl.side_effect = cancel_during_set
+
+    mock_critique_generator = AsyncMock(spec=CritiqueGeneratorService)
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=True,
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique_generator,
+    )
+
+    cmd = AskCommand(question="캐시 저장 중 취소", is_cancelled=lambda: cancelled)
+    results = [item async for item in use_case.execute(cmd)]
+
+    answer = "".join(r for r in results if not r.startswith("__"))
+    assert answer == "테스트 답변입니다."
+    assert not any(r.startswith("__CONFIDENCE:") for r in results)
+    mock_critique_generator.generate.assert_not_called()
