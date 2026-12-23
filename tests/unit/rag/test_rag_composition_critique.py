@@ -86,6 +86,9 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
         sentinel_llm_cache = MagicMock()
         mocks["RedisLlmCacheAdapter"].return_value = sentinel_llm_cache
 
+        sentinel_reranker = MagicMock(name="http_reranker_adapter")
+        mocks["HttpRerankerAdapter"].return_value = sentinel_reranker
+
         composition = await build_rag_composition(
             settings, mongo_db_mock, redis_mock, redis_cb_mock
         )
@@ -97,6 +100,7 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
         assert kwargs.get("critique_generator") is sentinel_critique_generator
         assert composition.llm_cache is sentinel_llm_cache
         assert composition.semantic_cache is mock_semantic_cache
+        assert composition.reranker is sentinel_reranker
 
         # 보조 LLM 서비스 3종이 raw llm_provider가 아닌 LlmGatewayService를 주입받는지 검증
         for service_name in ("HydeService", "QueryDecomposer", "ConversationalQueryRewriter"):
@@ -109,3 +113,71 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
         mock_ragas_eval_cls.assert_called_once()
         _, ragas_kwargs = mock_ragas_eval_cls.call_args
         assert ragas_kwargs.get("llm_gateway") is sentinel_llm_gateway
+
+
+@pytest.mark.asyncio
+async def test_lifespan_closes_reranker_on_shutdown_and_isolates_errors():
+    from fastapi import FastAPI
+
+    from ai_service.main import lifespan
+
+    mock_settings = Settings(
+        node_env="test",
+        qdrant_url="http://localhost:6333",
+        qdrant_api_key="key",
+        embedding_dimension=1536,
+    )
+
+    for raise_on_aclose in (False, True):
+        mock_mongo_client = MagicMock()
+        mock_mongo_client.__getitem__.return_value = MagicMock()
+        mock_redis_client = AsyncMock()
+        mock_redis_cb_client = AsyncMock()
+
+        mock_reranker = MagicMock()
+        mock_reranker.aclose = AsyncMock(
+            side_effect=RuntimeError("aclose failure") if raise_on_aclose else None
+        )
+        mock_rag_composition = MagicMock()
+        mock_rag_composition.llm_cache = MagicMock()
+        mock_rag_composition.semantic_cache = MagicMock()
+        mock_rag_composition.reranker = mock_reranker
+
+        mock_ask_consumer = AsyncMock()
+        mock_ingest_consumer = AsyncMock()
+        mock_knowledge_composition = MagicMock()
+
+        with (
+            patch("ai_service.main.get_settings", return_value=mock_settings),
+            patch("ai_service.main.AsyncIOMotorClient", return_value=mock_mongo_client),
+            patch(
+                "ai_service.main.Redis",
+                side_effect=[mock_redis_client, mock_redis_cb_client],
+            ),
+            patch(
+                "ai_service.main.build_rag_composition",
+                AsyncMock(return_value=mock_rag_composition),
+            ),
+            patch(
+                "ai_service.main.AskRequestedConsumer",
+                return_value=mock_ask_consumer,
+            ),
+            patch(
+                "ai_service.main.build_knowledge_composition",
+                AsyncMock(return_value=mock_knowledge_composition),
+            ),
+            patch(
+                "ai_service.main.IngestRequestedConsumer",
+                return_value=mock_ingest_consumer,
+            ),
+        ):
+            test_app = FastAPI()
+            async with lifespan(test_app):
+                pass
+
+        mock_ask_consumer.stop.assert_awaited_once()
+        mock_ingest_consumer.stop.assert_awaited_once()
+        mock_reranker.aclose.assert_awaited_once()
+        mock_mongo_client.close.assert_called_once()
+        mock_redis_client.aclose.assert_awaited_once()
+        mock_redis_cb_client.aclose.assert_awaited_once()
