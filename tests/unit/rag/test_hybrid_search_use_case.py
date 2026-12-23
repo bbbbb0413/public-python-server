@@ -453,3 +453,281 @@ class TestHybridSearchUseCase:
 
         with pytest.raises(asyncio.CancelledError):
             await use_case.execute(HybridSearchCommand(question="질문입니다", use_hyde=True))
+
+    async def test_렉시컬_검색_실패_시_메인_벡터_결과로_완료하고_질문_원문_없이_경고를_기록한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        secret_question = "민감한 사용자 질문 원문 ABC-999"
+        mock_vector_store.find_similar.return_value = [_make_result("doc-vec", 0, 0.92)]
+        mock_lexical_search.search_by_text.side_effect = TimeoutError("렉시컬 타임아웃")
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await use_case.execute(HybridSearchCommand(question=secret_question))
+
+        assert [chunk.metadata.document_id for chunk in result.chunks] == ["doc-vec"]
+        warning_records = [r for r in caplog.records if r.levelno == logging.WARNING]
+        assert len(warning_records) == 1
+        assert "lexical" in warning_records[0].getMessage()
+        assert secret_question not in warning_records[0].getMessage()
+        assert warning_records[0].exc_info is not None
+
+    async def test_HyDE_벡터_검색과_서브쿼리_일부_실패_시_성공_결과로_정상_완료한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        mock_hyde_service.generate_hypothetical_document.return_value = "가설 문서"
+        mock_embedding_provider.embed.side_effect = [
+            [[0.1, 0.2, 0.3]],
+            [[0.4, 0.5, 0.6]],
+        ]
+        mock_query_decomposer.should_decompose.return_value = True
+        mock_query_decomposer.decompose.return_value = ["서브 질문 1", "서브 질문 2"]
+
+        mock_vector_store.find_similar.side_effect = [
+            [_make_result("doc-main", 0, 0.9)],
+            TimeoutError("HyDE 벡터 검색 타임아웃"),
+        ]
+        mock_lexical_search.search_by_text.side_effect = [
+            [_make_result("doc-lex", 0, 0.6)],
+            RuntimeError("서브쿼리 1 실패"),
+            [_make_result("doc-sub2", 0, 0.7)],
+        ]
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await use_case.execute(
+                HybridSearchCommand(question="복합 질문 원문", use_hyde=True)
+            )
+
+        doc_ids = {chunk.metadata.document_id for chunk in result.chunks}
+        assert doc_ids == {"doc-main", "doc-lex", "doc-sub2"}
+        warning_messages = [
+            r.getMessage() for r in caplog.records if r.levelno == logging.WARNING
+        ]
+        assert any("hyde_vector" in msg for msg in warning_messages)
+        assert any("sub_lexical" in msg for msg in warning_messages)
+        assert all("복합 질문 원문" not in msg for msg in warning_messages)
+
+    async def test_메인_벡터_검색이_실패해도_렉시컬_검색이_성공하면_정상_완료한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        mock_vector_store.find_similar.side_effect = ConnectionError("벡터 일시 오류")
+        mock_lexical_search.search_by_text.return_value = [_make_result("doc-lex", 0, 0.8)]
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await use_case.execute(HybridSearchCommand(question="질문입니다"))
+
+        assert [chunk.metadata.document_id for chunk in result.chunks] == ["doc-lex"]
+        assert any(
+            r.levelno == logging.WARNING and "vector" in r.getMessage() for r in caplog.records
+        )
+
+    async def test_일부_검색이_빈_리스트로_성공하고_나머지가_실패하면_예외_없이_빈_결과를_반환한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        mock_vector_store.find_similar.return_value = []
+        mock_lexical_search.search_by_text.side_effect = TimeoutError("렉시컬 타임아웃")
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        result = await use_case.execute(HybridSearchCommand(question="질문입니다"))
+
+        assert result.chunks == []
+
+    async def test_모든_검색이_동시에_실패하면_빈_결과_대신_첫_번째_예외를_재전파한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        mock_hyde_service.generate_hypothetical_document.return_value = "가설 문서"
+        mock_embedding_provider.embed.side_effect = [
+            [[0.1, 0.2, 0.3]],
+            [[0.4, 0.5, 0.6]],
+        ]
+        mock_query_decomposer.should_decompose.return_value = True
+        mock_query_decomposer.decompose.return_value = ["서브 질문 1"]
+
+        mock_vector_store.find_similar.side_effect = [
+            ConnectionError("Qdrant 메인 벡터 전면 장애"),
+            TimeoutError("HyDE 벡터 장애"),
+        ]
+        mock_lexical_search.search_by_text.side_effect = [
+            RuntimeError("렉시컬 장애"),
+            RuntimeError("서브쿼리 장애"),
+        ]
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        with pytest.raises(ConnectionError, match="Qdrant 메인 벡터 전면 장애"):
+            await use_case.execute(HybridSearchCommand(question="질문입니다", use_hyde=True))
+
+    async def test_Step2_검색_중_CancelledError는_삼키지_않고_전파한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        mock_vector_store.find_similar.return_value = [_make_result("doc-1", 0, 0.9)]
+        mock_lexical_search.search_by_text.side_effect = asyncio.CancelledError()
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await use_case.execute(HybridSearchCommand(question="질문입니다"))
+
+    async def test_reranker_활성화_시_후보가_비어_있으면_리랭커를_호출하지_않는다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        mock_vector_store.find_similar.return_value = []
+        mock_lexical_search.search_by_text.return_value = []
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        result = await use_case.execute(HybridSearchCommand(question="매칭 없는 질문"))
+
+        assert result.chunks == []
+        mock_reranker.rerank.assert_not_called()
+
+    async def test_reranker가_예외를_던지면_경고_후_RRF_문서_중복_제거_결과로_폴백한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        mock_vector_store.find_similar.return_value = [
+            _make_result("doc-1", 0, 0.9),
+            _make_result("doc-1", 1, 0.8),
+        ]
+        mock_lexical_search.search_by_text.return_value = [_make_result("doc-2", 0, 0.7)]
+        mock_reranker.rerank.side_effect = RuntimeError("리랭커 내부 오류")
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await use_case.execute(HybridSearchCommand(question="질문입니다"))
+
+        doc_ids = [chunk.metadata.document_id for chunk in result.chunks]
+        assert len(doc_ids) == 2
+        assert set(doc_ids) == {"doc-1", "doc-2"}
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    async def test_Step4_리랭커의_CancelledError는_삼키지_않고_전파한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        mock_reranker.rerank.side_effect = asyncio.CancelledError()
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await use_case.execute(HybridSearchCommand(question="질문입니다"))

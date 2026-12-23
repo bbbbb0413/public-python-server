@@ -76,6 +76,7 @@ class RagComposition:
     ragas_eval_service: RagasEvalService | None = None
     llm_cache: RedisLlmCacheAdapter | Any | None = None
     semantic_cache: RedisSemanticCacheAdapter | Any | None = None
+    reranker: HttpRerankerAdapter | Any | None = None
 
 
 async def build_rag_composition(
@@ -204,4 +205,5 @@ async def build_rag_composition(
         ragas_eval_service=ragas_eval_service,
         llm_cache=llm_cache,
         semantic_cache=semantic_cache,
+        reranker=reranker,
     )

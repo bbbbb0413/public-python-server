@@ -1,3 +1,4 @@
+import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
@@ -22,6 +23,8 @@ from ai_service.rag.infrastructure.messaging.ask_requested_consumer import (
 )
 from ai_service.rag.rag_composition import build_rag_composition
 from ai_service.rag.router import router as rag_router
+
+logger = logging.getLogger(__name__)
 
 
 @asynccontextmanager
@@ -76,6 +79,16 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         await ask_requested_consumer.stop()
         await ingest_requested_consumer.stop()
+        reranker = getattr(rag_composition, "reranker", None)
+        reranker_aclose = getattr(reranker, "aclose", None)
+        if callable(reranker_aclose):
+            try:
+                await reranker_aclose()
+            except Exception:
+                logger.warning(
+                    "리랭커 HTTP 클라이언트 정리 중 오류가 발생했습니다.",
+                    exc_info=True,
+                )
         mongo_client.close()
         await redis_client.aclose()
         await redis_cb_client.aclose()

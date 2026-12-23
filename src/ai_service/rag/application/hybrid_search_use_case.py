@@ -130,15 +130,18 @@ class HybridSearchUseCase:
                 )
 
         # Step 2: 멀티 쿼리 병렬 검색 (Vector + Lexical)
-        search_coros: list[Any] = [
-            self._vector_store.find_similar(query_embedding, self._candidate_k),
-            self._lexical_search.search_by_text(command.query, self._candidate_k),
+        search_tasks: list[tuple[str, Any]] = [
+            ("vector", self._vector_store.find_similar(query_embedding, self._candidate_k)),
+            ("lexical", self._lexical_search.search_by_text(command.query, self._candidate_k)),
         ]
 
         if hyde_embedding is not None:
-            search_coros.append(
-                self._vector_store.find_similar(
-                    hyde_embedding, self._candidate_k, HYDE_SIMILARITY_THRESHOLD
+            search_tasks.append(
+                (
+                    "hyde_vector",
+                    self._vector_store.find_similar(
+                        hyde_embedding, self._candidate_k, HYDE_SIMILARITY_THRESHOLD
+                    ),
                 )
             )
 
@@ -149,25 +152,65 @@ class HybridSearchUseCase:
             if not cleaned_sub_q or cleaned_sub_q in seen_sub_queries:
                 continue
             seen_sub_queries.add(cleaned_sub_q)
-            search_coros.append(
-                self._lexical_search.search_by_text(cleaned_sub_q, self._candidate_k)
+            search_tasks.append(
+                (
+                    "sub_lexical",
+                    self._lexical_search.search_by_text(cleaned_sub_q, self._candidate_k),
+                )
             )
 
-        raw_results = await asyncio.gather(*search_coros)
-        search_lists: list[list[SimilaritySearchResult]] = [r for r in raw_results if r]
+        raw_results = await asyncio.gather(
+            *(coro for _, coro in search_tasks),
+            return_exceptions=True,
+        )
+
+        for result in raw_results:
+            if isinstance(result, BaseException) and not isinstance(result, Exception):
+                raise result
+
+        search_lists: list[list[SimilaritySearchResult]] = []
+        succeeded_count = 0
+        first_error: Exception | None = None
+        for (label, _), result in zip(search_tasks, raw_results, strict=True):
+            if isinstance(result, BaseException):
+                if not isinstance(result, Exception):
+                    raise result
+                if first_error is None:
+                    first_error = result
+                logger.warning(
+                    "하이브리드 검색 하위 쿼리 실패 (%s): 나머지 검색 결과로 계속 진행합니다.",
+                    label,
+                    exc_info=(type(result), result, result.__traceback__),
+                )
+                continue
+            succeeded_count += 1
+            if result:
+                search_lists.append(result)
+
+        if succeeded_count == 0 and first_error is not None:
+            raise first_error
 
         # Step 3: RRF(Reciprocal Rank Fusion) 융합
         fused = self._rrf_fusion.fuse(search_lists, self._rrf_k)
         candidates = fused[: self._candidate_k]
 
         # Step 4: 리랭커 적용 (활성화 시)
-        if self._reranker_enabled:
-            reranked = await self._reranker.rerank(command.query, candidates, self._reranker_top_n)
-            chunks = (
-                reranked
-                if reranked
-                else self._deduplicate_by_document(candidates[: self._reranker_top_n])
-            )
+        if self._reranker_enabled and candidates:
+            try:
+                reranked = await self._reranker.rerank(
+                    command.query, candidates, self._reranker_top_n
+                )
+                chunks = (
+                    reranked
+                    if reranked
+                    else self._deduplicate_by_document(candidates[: self._reranker_top_n])
+                )
+            except Exception:
+                logger.warning(
+                    "리랭커 호출에 실패하여 RRF 상위 결과로 폴백합니다.",
+                    exc_info=True,
+                )
+                chunks = self._deduplicate_by_document(candidates[: self._reranker_top_n])
         else:
             chunks = self._deduplicate_by_document(candidates[: self._reranker_top_n])
 
