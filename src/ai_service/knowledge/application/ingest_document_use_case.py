@@ -1,4 +1,6 @@
+import asyncio
 import hashlib
+import inspect
 import io
 import logging
 import re
@@ -58,6 +60,13 @@ CONTEXT_PREFIX_LOOKAHEAD = 100
 PARENT_ANCHOR_LENGTH = 100
 DOC_SAMPLE_LENGTH = 200
 OFFSET_PROBE_LENGTH = 50
+_CANCELLED_MESSAGE = "문서 인제스트가 취소되었습니다."
+
+CancelCheckCallback = Callable[[], bool | Awaitable[bool]]
+
+
+class IngestCancelledError(Exception):
+    """문서 인제스트가 취소되었음을 나타내는 예외."""
 
 
 class IngestDocumentUseCase:
@@ -96,7 +105,11 @@ class IngestDocumentUseCase:
         self,
         command: IngestDocumentCommand,
         on_progress: Callable[[str, int], Awaitable[None]] | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> Document:
+        if await self._check_cancelled(is_cancelled):
+            raise IngestCancelledError(_CANCELLED_MESSAGE)
+
         existing: Document | None = None
         if command.document_id:
             existing = await self._document_repo.find_by_id(command.document_id)
@@ -120,22 +133,43 @@ class IngestDocumentUseCase:
                 document_id, command.content, command.file_name, command.mime_type
             )
 
+            if await self._check_cancelled(is_cancelled):
+                raise IngestCancelledError(_CANCELLED_MESSAGE)
+
             if on_progress:
                 await on_progress("extract", 20)
-            raw_text = self._extract_text(command.content, command.mime_type)
+            raw_text = await asyncio.to_thread(
+                self._extract_text, command.content, command.mime_type
+            )
+
+            if await self._check_cancelled(is_cancelled):
+                raise IngestCancelledError(_CANCELLED_MESSAGE)
+
             verdict = self._rag_validator.inspect_input(raw_text)
             if not verdict.is_allowed():
                 raise ValueError(f"인제스트 차단: {verdict.get_reason()}")
 
             vector_docs = await self._build_vector_docs(
-                raw_text, document_id, command.file_name, on_progress=on_progress
+                raw_text,
+                document_id,
+                command.file_name,
+                on_progress=on_progress,
+                is_cancelled=is_cancelled,
             )
+
+            if await self._check_cancelled(is_cancelled):
+                raise IngestCancelledError(_CANCELLED_MESSAGE)
 
             existing_point_ids = await self._vector_store.find_point_ids_by_document_id(document_id)
             existing_point_id_set = set(existing_point_ids)
 
+            if await self._check_cancelled(is_cancelled):
+                raise IngestCancelledError(_CANCELLED_MESSAGE)
+
             if on_progress:
                 await on_progress("index", 90)
+                if await self._check_cancelled(is_cancelled):
+                    raise IngestCancelledError(_CANCELLED_MESSAGE)
             await self._vector_store.upsert(vector_docs)
 
             ordered_new_point_ids = list(dict.fromkeys(_to_point_id(d.id) for d in vector_docs))
@@ -149,6 +183,23 @@ class IngestDocumentUseCase:
 
             processed = document.mark_processed(len(vector_docs))
             updated = await self._document_repo.update(processed)
+        except IngestCancelledError:
+            logger.info(
+                "문서 수집 취소: document_id=%s, file_name=%s",
+                document_id,
+                command.file_name,
+            )
+            if not was_processed:
+                cancelled_doc = document.mark_failed(_CANCELLED_MESSAGE)
+                try:
+                    await self._document_repo.update(cancelled_doc)
+                except Exception:
+                    logger.warning(
+                        "문서 수집 취소 상태 갱신 실패: document_id=%s",
+                        document_id,
+                        exc_info=True,
+                    )
+            raise
         except Exception as exc:
             logger.exception("문서 수집 실패: %s", command.file_name)
             if added_point_ids:
@@ -204,12 +255,30 @@ class IngestDocumentUseCase:
                 exc_info=True,
             )
 
+    @staticmethod
+    async def _check_cancelled(callback: CancelCheckCallback | None) -> bool:
+        if callback is None:
+            return False
+        try:
+            result = callback()
+            if inspect.isawaitable(result):
+                return bool(await result)
+            return bool(result)
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "IngestDocumentUseCase 취소 여부 확인 실패 (정상 진행)", exc_info=True
+            )
+            return False
+
     async def _build_vector_docs(
         self,
         raw_text: str,
         document_id: str,
         file_name: str,
         on_progress: Callable[[str, int], Awaitable[None]] | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> list[VectorDocument]:
         if on_progress:
             await on_progress("chunk", 45)
@@ -217,12 +286,14 @@ class IngestDocumentUseCase:
         parent_offsets = self._compute_chunk_offsets(raw_text, parent_texts)
 
         if self._contextual_embeddings_enabled:
-            context_prefixes = [
-                await self._generate_contextual_prefix(
+            context_prefixes: list[str] = []
+            for i, parent_text in enumerate(parent_texts):
+                if await self._check_cancelled(is_cancelled):
+                    raise IngestCancelledError(_CANCELLED_MESSAGE)
+                prefix = await self._generate_contextual_prefix(
                     file_name, raw_text, parent_text, parent_offsets[i]
                 )
-                for i, parent_text in enumerate(parent_texts)
-            ]
+                context_prefixes.append(prefix)
         else:
             context_prefixes = ["" for _ in parent_texts]
 
@@ -233,6 +304,9 @@ class IngestDocumentUseCase:
         global_child_index = 0
 
         for pi, parent_text in enumerate(parent_texts):
+            if await self._check_cancelled(is_cancelled):
+                raise IngestCancelledError(_CANCELLED_MESSAGE)
+
             parent_id = hashlib.sha256(f"{document_id}:parent:{pi}".encode()).hexdigest()
             context_prefix = context_prefixes[pi]
 
@@ -364,3 +438,10 @@ class IngestDocumentUseCase:
         text = re.sub(r"[ \t]+", " ", text)
         text = re.sub(r"\n{3,}", "\n\n", text)
         return text.strip()
+
+
+__all__ = [
+    "CancelCheckCallback",
+    "IngestCancelledError",
+    "IngestDocumentUseCase",
+]

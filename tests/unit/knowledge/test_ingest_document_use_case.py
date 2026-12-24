@@ -1,11 +1,17 @@
+import asyncio
 import hashlib
+import threading
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from pypdf.errors import PdfStreamError
 
-from ai_service.knowledge.application.ingest_document_use_case import IngestDocumentUseCase
+import ai_service.knowledge.application.ingest_document_use_case as ingest_module
+from ai_service.knowledge.application.ingest_document_use_case import (
+    IngestCancelledError,
+    IngestDocumentUseCase,
+)
 from ai_service.knowledge.repository import _to_point_id
 from ai_service.knowledge.schemas import Document, IngestDocumentCommand
 from ai_service.rag.schemas import GuardrailVerdict
@@ -1050,6 +1056,388 @@ async def test_ingest_document_use_case_persists_when_document_id_not_found(mock
     updated_doc = mock_dependencies["doc_repo"].update.await_args[0][0]
     assert updated_doc.id == "doc-123"
     assert updated_doc.status == "processed"
+
+
+def _multi_parent_content(parent_count: int) -> bytes:
+    """각 단락이 PARENT_CHUNK_SIZE(1536)에 근접해 parent_count개의 부모 청크로 분할되는 본문."""
+    return "\n\n".join(
+        [f"부모 청크 {idx}의 본문 내용입니다. " * 60 for idx in range(1, parent_count + 1)]
+    ).encode()
+
+
+def test_ingest_document_use_case_exports_cancel_symbols():
+    assert set(ingest_module.__all__) >= {
+        "CancelCheckCallback",
+        "IngestCancelledError",
+        "IngestDocumentUseCase",
+    }
+    assert issubclass(IngestCancelledError, Exception)
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_offloads_pdf_extraction_to_worker_thread(mock_dependencies):
+    use_case = _make_use_case(mock_dependencies)
+    main_thread_id = threading.get_ident()
+    worker_thread_ids: list[int] = []
+    started = threading.Event()
+    allow_finish = threading.Event()
+    sibling_ran_before_extract_finished = False
+    unblocked = False
+
+    def blocking_extract(content: bytes, mime_type: str) -> str:
+        nonlocal unblocked
+        worker_thread_ids.append(threading.get_ident())
+        started.set()
+        unblocked = allow_finish.wait(timeout=1.0)
+        return "PDF에서 비블로킹으로 추출된 본문입니다."
+
+    use_case._extract_text = blocking_extract  # type: ignore[method-assign]
+
+    async def sibling_task() -> None:
+        nonlocal sibling_ran_before_extract_finished
+        while not started.is_set():
+            await asyncio.sleep(0.005)
+        sibling_ran_before_extract_finished = True
+        allow_finish.set()
+
+    command = IngestDocumentCommand(
+        file_name="large.pdf",
+        mime_type="application/pdf",
+        content=b"%PDF-1.4-fake-binary",
+    )
+
+    result, _ = await asyncio.gather(use_case.execute(command), sibling_task())
+
+    assert len(worker_thread_ids) == 1
+    assert worker_thread_ids[0] != main_thread_id
+    assert sibling_ran_before_extract_finished is True
+    assert unblocked is True
+    assert result.status == "processed"
+    assert result.chunk_count == 1
+    upserted_docs = mock_dependencies["vector_store"].upsert.await_args.args[0]
+    assert len(upserted_docs) == 1
+    assert upserted_docs[0].text == "PDF에서 비블로킹으로 추출된 본문입니다."
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancelled_before_entry_skips_db_and_storage(mock_dependencies):
+    llm_cache = AsyncMock()
+    semantic_cache = AsyncMock()
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    command = IngestDocumentCommand(
+        document_id="doc-pre-cancelled",
+        file_name="cancel.txt",
+        mime_type="text/plain",
+        content=b"Content that should not be persisted.",
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(command, is_cancelled=lambda: True)
+
+    mock_dependencies["doc_repo"].find_by_id.assert_not_called()
+    mock_dependencies["doc_repo"].persist.assert_not_called()
+    mock_dependencies["doc_repo"].save_original_file.assert_not_called()
+    mock_dependencies["doc_repo"].update.assert_not_called()
+    mock_dependencies["embedding_provider"].embed.assert_not_called()
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+    llm_cache.invalidate_all.assert_not_called()
+    semantic_cache.invalidate_all.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancelled_after_extract_marks_new_doc_failed(mock_dependencies):
+    llm_cache = AsyncMock()
+    semantic_cache = AsyncMock()
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    cancelled = False
+
+    def extract_and_cancel(content: bytes, mime_type: str) -> str:
+        nonlocal cancelled
+        cancelled = True
+        return content.decode("utf-8")
+
+    use_case._extract_text = extract_and_cancel  # type: ignore[method-assign]
+
+    async def is_cancelled() -> bool:
+        return cancelled
+
+    command = IngestDocumentCommand(
+        file_name="after_extract.txt",
+        mime_type="text/plain",
+        content=b"Extracted content.",
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(command, is_cancelled=is_cancelled)
+
+    mock_dependencies["embedding_provider"].embed.assert_not_called()
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+    llm_cache.invalidate_all.assert_not_called()
+    semantic_cache.invalidate_all.assert_not_called()
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    updated_doc = mock_dependencies["doc_repo"].update.await_args.args[0]
+    assert updated_doc.status == "failed"
+    assert updated_doc.error_message == "문서 인제스트가 취소되었습니다."
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancelled_mid_embedding_loop_stops_remaining_chunks(
+    mock_dependencies,
+):
+    llm_cache = AsyncMock()
+    semantic_cache = AsyncMock()
+    cancelled = False
+
+    async def embed_and_cancel_after_first(texts: list[str]) -> list[list[float]]:
+        nonlocal cancelled
+        cancelled = True
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=embed_and_cancel_after_first
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    async def is_cancelled() -> bool:
+        return cancelled
+
+    command = IngestDocumentCommand(
+        file_name="multi_parent.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(3),
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(command, is_cancelled=is_cancelled)
+
+    assert mock_dependencies["embedding_provider"].embed.await_count == 1
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+    llm_cache.invalidate_all.assert_not_called()
+    semantic_cache.invalidate_all.assert_not_called()
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    updated_doc = mock_dependencies["doc_repo"].update.await_args.args[0]
+    assert updated_doc.status == "failed"
+    assert updated_doc.error_message == "문서 인제스트가 취소되었습니다."
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancelled_during_contextual_prefix_loop(mock_dependencies):
+    cancelled = False
+    stream_calls = 0
+
+    async def fake_stream(messages):
+        nonlocal cancelled, stream_calls
+        stream_calls += 1
+        cancelled = True
+        yield "요약 문맥입니다."
+
+    mock_dependencies["llm_provider"].stream = fake_stream
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+    )
+
+    command = IngestDocumentCommand(
+        file_name="contextual.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(3),
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(command, is_cancelled=lambda: cancelled)
+
+    assert stream_calls == 1
+    mock_dependencies["embedding_provider"].embed.assert_not_called()
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancelled_right_before_upsert_skips_upsert(mock_dependencies):
+    cancelled = False
+
+    async def find_points_and_cancel(doc_id: str) -> list[str]:
+        nonlocal cancelled
+        cancelled = True
+        return []
+
+    mock_dependencies["vector_store"].find_point_ids_by_document_id = AsyncMock(
+        side_effect=find_points_and_cancel
+    )
+
+    progress_steps: list[tuple[str, int]] = []
+
+    async def on_progress(step: str, progress: int) -> None:
+        progress_steps.append((step, progress))
+
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="before_upsert.txt",
+        mime_type="text/plain",
+        content=b"Single chunk content.",
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(command, on_progress=on_progress, is_cancelled=lambda: cancelled)
+
+    assert ("index", 90) not in progress_steps
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    updated_doc = mock_dependencies["doc_repo"].update.await_args.args[0]
+    assert updated_doc.status == "failed"
+    assert updated_doc.error_message == "문서 인제스트가 취소되었습니다."
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_reindex_cancelled_preserves_processed_document_and_vectors(
+    mock_dependencies,
+):
+    existing_doc = Document(
+        id="doc-processed-cancel",
+        file_name="existing.txt",
+        mime_type="text/plain",
+        chunk_count=5,
+        status="processed",
+        created_at=datetime.now(UTC),
+    )
+    mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=existing_doc)
+    cancelled = False
+
+    async def embed_and_cancel(texts: list[str]) -> list[list[float]]:
+        nonlocal cancelled
+        cancelled = True
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(side_effect=embed_and_cancel)
+    llm_cache = AsyncMock()
+    semantic_cache = AsyncMock()
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+    )
+
+    command = IngestDocumentCommand(
+        document_id="doc-processed-cancel",
+        file_name="existing.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(3),
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(command, is_cancelled=lambda: cancelled)
+
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+    mock_dependencies["vector_store"].delete_points_by_ids.assert_not_called()
+    mock_dependencies["doc_repo"].update.assert_not_called()
+    llm_cache.invalidate_all.assert_not_called()
+    semantic_cache.invalidate_all.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancel_status_update_error_is_isolated(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    cancelled = False
+
+    async def save_and_cancel(*args, **kwargs):
+        nonlocal cancelled
+        cancelled = True
+
+    mock_dependencies["doc_repo"].save_original_file = AsyncMock(side_effect=save_and_cancel)
+    mock_dependencies["doc_repo"].update = AsyncMock(side_effect=OSError("mongo write failed"))
+
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="cancel_update_err.txt",
+        mime_type="text/plain",
+        content=b"Content.",
+    )
+
+    with caplog.at_level("WARNING"), pytest.raises(IngestCancelledError):
+        await use_case.execute(command, is_cancelled=lambda: cancelled)
+
+    mock_dependencies["doc_repo"].update.assert_awaited_once()
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancel_callback_exception_falls_back_to_false(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    async def broken_cancel_check() -> bool:
+        raise ConnectionError("redis check failed")
+
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="fallback.txt",
+        mime_type="text/plain",
+        content=b"Normal document content.",
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await use_case.execute(command, is_cancelled=broken_cancel_check)
+
+    assert result.status == "processed"
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ingest_document_cancel_callback_propagates_asyncio_cancelled_error(
+    mock_dependencies,
+):
+    async def cancelled_task_check() -> bool:
+        raise asyncio.CancelledError()
+
+    use_case = _make_use_case(mock_dependencies)
+    command = IngestDocumentCommand(
+        file_name="task_cancel.txt",
+        mime_type="text/plain",
+        content=b"Normal document content.",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await use_case.execute(command, is_cancelled=cancelled_task_check)
+
 
 
 
