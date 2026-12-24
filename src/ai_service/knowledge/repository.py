@@ -259,18 +259,57 @@ class QdrantVectorAdapter:
             for point in response.points
         ]
 
+    async def _scroll_all(
+        self,
+        scroll_filter: Filter,
+        *,
+        with_payload: bool,
+        with_vectors: bool | None = None,
+    ) -> list[Any]:
+        all_records: list[Any] = []
+        next_offset: Any | None = None
+        seen_offsets: set[Any] = set()
+
+        while True:
+            kwargs: dict[str, Any] = {
+                "collection_name": self._collection_name,
+                "scroll_filter": scroll_filter,
+                "limit": _SCROLL_PAGE_LIMIT,
+                "with_payload": with_payload,
+            }
+            if with_vectors is not None:
+                kwargs["with_vectors"] = with_vectors
+            if next_offset is not None:
+                kwargs["offset"] = next_offset
+
+            records, next_offset = await self._client.scroll(**kwargs)
+            all_records.extend(records)
+
+            if next_offset is None:
+                break
+            if next_offset in seen_offsets:
+                logger.warning(
+                    "Qdrant scroll 반복 오프셋 감지로 페이지네이션 중단: "
+                    "collection=%s, offset=%r, collected=%d",
+                    self._collection_name,
+                    next_offset,
+                    len(all_records),
+                )
+                break
+            seen_offsets.add(next_offset)
+
+        return all_records
+
     async def find_by_parent_chunk_ids(
         self, parent_chunk_ids: list[str]
     ) -> list[SimilaritySearchResult]:
         if not parent_chunk_ids:
             return []
 
-        records, _ = await self._client.scroll(
-            collection_name=self._collection_name,
-            scroll_filter=Filter(
+        records = await self._scroll_all(
+            Filter(
                 must=[FieldCondition(key="parentChunkId", match=MatchAny(any=parent_chunk_ids))]
             ),
-            limit=_SCROLL_PAGE_LIMIT,
             with_payload=True,
         )
         results = [
@@ -285,12 +324,8 @@ class QdrantVectorAdapter:
         return results
 
     async def find_chunks_by_document_id(self, document_id: str) -> list[SimilaritySearchResult]:
-        records, _ = await self._client.scroll(
-            collection_name=self._collection_name,
-            scroll_filter=Filter(
-                must=[FieldCondition(key="documentId", match=MatchValue(value=document_id))]
-            ),
-            limit=_SCROLL_PAGE_LIMIT,
+        records = await self._scroll_all(
+            Filter(must=[FieldCondition(key="documentId", match=MatchValue(value=document_id))]),
             with_payload=True,
         )
         results = [
@@ -315,12 +350,8 @@ class QdrantVectorAdapter:
         )
 
     async def find_point_ids_by_document_id(self, document_id: str) -> list[str]:
-        records, _ = await self._client.scroll(
-            collection_name=self._collection_name,
-            scroll_filter=Filter(
-                must=[FieldCondition(key="documentId", match=MatchValue(value=document_id))]
-            ),
-            limit=_SCROLL_PAGE_LIMIT,
+        records = await self._scroll_all(
+            Filter(must=[FieldCondition(key="documentId", match=MatchValue(value=document_id))]),
             with_payload=False,
             with_vectors=False,
         )
