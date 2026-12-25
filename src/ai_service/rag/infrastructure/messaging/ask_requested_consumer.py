@@ -121,6 +121,11 @@ class AskRequestedConsumer:
         is_budget_exhausted: bool = False
         last_rewritten_query: str | None = None
         eval_contexts: list[str] | None = None
+        collected: list[str] = []
+        sources: list[dict[str, Any]] | None = None
+        # 에이전틱 경로는 자체 on_progress로 searching/generating/critiquing/refining을
+        # 이미 관리하므로 여기서는 단순 경로에서만 "generating" 전환을 한 번 알린다.
+        generating_announced = complexity == "complex"
 
         def on_contexts(contexts: list[str]) -> None:
             nonlocal eval_contexts
@@ -146,7 +151,47 @@ class AskRequestedConsumer:
                 return True
             return False
 
+        async def on_rewritten_query(rewritten_query: str) -> None:
+            nonlocal last_rewritten_query
+            if await check_cancelled():
+                return
+            last_rewritten_query = rewritten_query
+            if rewritten_query.strip() and not generating_announced:
+                await self._publisher.publish_progress(
+                    message.job_id,
+                    {
+                        "iteration": 0,
+                        "phase": "searching",
+                        "rewrittenQuery": rewritten_query,
+                    },
+                )
+
+        async def on_sources(received_sources: list[dict[str, Any]]) -> None:
+            nonlocal sources, generating_announced
+            if await check_cancelled():
+                return
+            sources = list(received_sources)
+            await self._publisher.publish_sources(message.job_id, sources)
+            if not generating_announced:
+                await self._publisher.publish_progress(
+                    message.job_id, {"iteration": 0, "phase": "generating"}
+                )
+                generating_announced = True
+
+        async def on_confidence(meta: dict[str, Any]) -> None:
+            nonlocal last_confidence, last_missing, is_budget_exhausted
+            if await check_cancelled():
+                return
+            if "confidence" in meta:
+                last_confidence = meta["confidence"]
+            if "missing" in meta:
+                last_missing = meta["missing"]
+            if "isBudgetExhausted" in meta:
+                is_budget_exhausted = bool(meta["isBudgetExhausted"])
+
+        target_use_case: Any
         if complexity == "complex":
+            target_use_case = composition.agentic_ask_use_case
             last_refined_queries = []
 
             async def on_progress(data: dict[str, Any]) -> None:
@@ -193,9 +238,13 @@ class AskRequestedConsumer:
                     session_id=session.get_session_id() if session else None,
                     on_contexts=on_contexts,
                     is_cancelled=check_cancelled,
+                    on_sources=on_sources,
+                    on_confidence=on_confidence,
                 )
             )
         else:
+            target_use_case = composition.ask_use_case
+
             async def on_simple_progress(data: dict[str, Any]) -> None:
                 await self._publisher.publish_progress(message.job_id, data)
 
@@ -215,19 +264,36 @@ class AskRequestedConsumer:
                     on_progress=on_simple_progress,
                     on_contexts=on_contexts,
                     is_cancelled=check_cancelled,
+                    on_sources=on_sources,
+                    on_confidence=on_confidence,
+                    on_rewritten_query=on_rewritten_query,
                 )
             )
 
-        collected: list[str] = []
-        sources: list[dict[str, Any]] | None = None
-        # 에이전틱 경로는 자체 on_progress로 searching/generating/critiquing/refining을
-        # 이미 관리하므로 여기서는 단순 경로에서만 "generating" 전환을 한 번 알린다.
-        generating_announced = complexity == "complex"
+        use_structured_callbacks = (
+            getattr(target_use_case, "supports_structured_metadata_callbacks", False) is True
+        )
+
+        async def _emit_token(token_chunk: str) -> None:
+            nonlocal generating_announced
+            if not generating_announced:
+                await self._publisher.publish_progress(
+                    message.job_id, {"iteration": 0, "phase": "generating"}
+                )
+                generating_announced = True
+            safe = composition.secret_pii_scanner.mask(token_chunk)
+            collected.append(safe)
+            await self._publisher.publish_token(message.job_id, safe)
+
         try:
             async for chunk in stream:
                 if await check_cancelled():
                     logger.info("ask job 취소 감지됨: jobId=%s", message.job_id)
                     break
+
+                if use_structured_callbacks:
+                    await _emit_token(chunk)
+                    continue
 
                 if chunk.startswith(_REWRITTEN_QUERY_PREFIX):
                     last_rewritten_query = chunk[len(_REWRITTEN_QUERY_PREFIX) :]
@@ -241,7 +307,26 @@ class AskRequestedConsumer:
                             },
                         )
                 elif chunk.startswith(_SOURCES_PREFIX):
-                    sources = json.loads(chunk[len(_SOURCES_PREFIX) :])
+                    raw_sources = chunk[len(_SOURCES_PREFIX) :]
+                    try:
+                        parsed_sources = json.loads(raw_sources)
+                    except json.JSONDecodeError:
+                        logger.warning(
+                            "레거시 __SOURCES JSON 파싱 실패 (일반 토큰으로 폴백): jobId=%s",
+                            message.job_id,
+                        )
+                        await _emit_token(chunk)
+                        continue
+                    if not isinstance(parsed_sources, list):
+                        logger.warning(
+                            "레거시 __SOURCES 페이로드 타입 불일치 (일반 토큰으로 폴백): "
+                            "jobId=%s, type=%s",
+                            message.job_id,
+                            type(parsed_sources).__name__,
+                        )
+                        await _emit_token(chunk)
+                        continue
+                    sources = parsed_sources
                     await self._publisher.publish_sources(message.job_id, sources)
                     if not generating_announced:
                         await self._publisher.publish_progress(
@@ -249,22 +334,33 @@ class AskRequestedConsumer:
                         )
                         generating_announced = True
                 elif chunk.startswith(_CONFIDENCE_PREFIX):
-                    meta = json.loads(chunk[len(_CONFIDENCE_PREFIX) :])
-                    if "confidence" in meta:
-                        last_confidence = meta["confidence"]
-                    if "missing" in meta:
-                        last_missing = meta["missing"]
-                    if "isBudgetExhausted" in meta:
-                        is_budget_exhausted = bool(meta["isBudgetExhausted"])
-                else:
-                    if not generating_announced:
-                        await self._publisher.publish_progress(
-                            message.job_id, {"iteration": 0, "phase": "generating"}
+                    raw_meta = chunk[len(_CONFIDENCE_PREFIX) :]
+                    try:
+                        parsed_meta = json.loads(raw_meta)
+                    except json.JSONDecodeError:
+                        logger.warning(
+                            "레거시 __CONFIDENCE JSON 파싱 실패 (일반 토큰으로 폴백): jobId=%s",
+                            message.job_id,
                         )
-                        generating_announced = True
-                    safe = composition.secret_pii_scanner.mask(chunk)
-                    collected.append(safe)
-                    await self._publisher.publish_token(message.job_id, safe)
+                        await _emit_token(chunk)
+                        continue
+                    if not isinstance(parsed_meta, dict):
+                        logger.warning(
+                            "레거시 __CONFIDENCE 페이로드 타입 불일치 (일반 토큰으로 폴백): "
+                            "jobId=%s, type=%s",
+                            message.job_id,
+                            type(parsed_meta).__name__,
+                        )
+                        await _emit_token(chunk)
+                        continue
+                    if "confidence" in parsed_meta:
+                        last_confidence = parsed_meta["confidence"]
+                    if "missing" in parsed_meta:
+                        last_missing = parsed_meta["missing"]
+                    if "isBudgetExhausted" in parsed_meta:
+                        is_budget_exhausted = bool(parsed_meta["isBudgetExhausted"])
+                else:
+                    await _emit_token(chunk)
         finally:
             aclose = getattr(stream, "aclose", None)
             if aclose is not None:

@@ -2817,3 +2817,230 @@ async def test_ask_use_case_skips_critique_when_cancelled_during_cache_write(
     assert answer == "테스트 답변입니다."
     assert not any(r.startswith("__CONFIDENCE:") for r in results)
     mock_critique_generator.generate.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async_cb", [False, True])
+async def test_ask_use_case_delivers_metadata_via_out_of_band_callbacks(
+    is_async_cb: bool,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [
+        SimilaritySearchResult(
+            text="환불 규정",
+            score=0.9,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-1",
+                file_name="policy.pdf",
+                chunk_index=0,
+            ),
+        )
+    ]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.return_value = "환불 규정 상세 조건"
+
+    mock_critique = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique.generate.return_value = Critique.of(
+        answered=True, missing=["예외 사항"], next_query="", confidence=0.72
+    )
+
+    received_rewritten: list[str] = []
+    received_sources: list[list[dict]] = []
+    received_confidence: list[dict] = []
+
+    if is_async_cb:
+
+        async def on_rewritten(q: str) -> None:
+            received_rewritten.append(q)
+
+        async def on_sources(s: list[dict]) -> None:
+            received_sources.append(s)
+
+        async def on_confidence(m: dict) -> None:
+            received_confidence.append(m)
+
+    else:
+
+        def on_rewritten(q: str) -> None:
+            received_rewritten.append(q)
+
+        def on_sources(s: list[dict]) -> None:
+            received_sources.append(s)
+
+        def on_confidence(m: dict) -> None:
+            received_confidence.append(m)
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique,
+    )
+
+    assert use_case.supports_structured_metadata_callbacks is True
+
+    cmd = AskCommand(
+        question="그럼 조건은?",
+        conversation_history=[{"role": "user", "content": "환불 규정 알려줘"}],
+        on_rewritten_query=on_rewritten,
+        on_sources=on_sources,
+        on_confidence=on_confidence,
+    )
+    stream_items = [item async for item in use_case.execute(cmd)]
+
+    assert not any(
+        item.startswith(("__SOURCES:", "__CONFIDENCE:", "__REWRITTEN_QUERY:"))
+        for item in stream_items
+    )
+    assert "".join(stream_items) == "테스트 답변입니다."
+    assert received_rewritten == ["환불 규정 상세 조건"]
+    assert len(received_sources) == 1
+    assert received_sources[0][0]["fileName"] == "policy.pdf"
+    assert received_confidence == [{"confidence": 0.72, "missing": ["예외 사항"]}]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["empty_chunks", "llm_cache_hit", "semantic_cache_hit"])
+async def test_ask_use_case_out_of_band_callbacks_for_empty_and_cache_paths(
+    scenario: str,
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = (
+        []
+        if scenario == "empty_chunks"
+        else [_make_chunk(document_id="doc-1", chunk_index=0, text="본문")]
+    )
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+
+    if scenario == "llm_cache_hit":
+        mock_llm_cache.get.return_value = "캐시된 답변"
+    elif scenario == "semantic_cache_hit":
+        mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+            answer="시맨틱 캐시 답변", score=0.95
+        )
+
+    mock_critique = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.88
+    )
+
+    received_sources: list[list[dict]] = []
+    received_confidence: list[dict] = []
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=(scenario == "semantic_cache_hit"),
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique,
+    )
+
+    cmd = AskCommand(
+        question="캐시 및 빈 청크 경로 테스트",
+        on_sources=lambda s: received_sources.append(s),
+        on_confidence=lambda m: received_confidence.append(m),
+    )
+    stream_items = [item async for item in use_case.execute(cmd)]
+
+    assert not any(
+        item.startswith(("__SOURCES:", "__CONFIDENCE:", "__REWRITTEN_QUERY:"))
+        for item in stream_items
+    )
+    if scenario == "empty_chunks":
+        assert received_sources == []
+        assert received_confidence == [{"confidence": 0.0, "missing": []}]
+        assert "".join(stream_items) == "테스트 답변입니다."
+    elif scenario == "llm_cache_hit":
+        assert len(received_sources) == 1
+        assert received_confidence == [{"confidence": 0.88, "missing": []}]
+        assert stream_items == ["캐시된 답변"]
+    else:
+        assert len(received_sources) == 1
+        assert received_confidence == [{"confidence": 0.88, "missing": []}]
+        assert stream_items == ["시맨틱 캐시 답변"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exc_factory", [RuntimeError, asyncio.CancelledError])
+async def test_ask_use_case_propagates_metadata_callback_exceptions(
+    exc_factory: type[BaseException],
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[_make_chunk(document_id="doc-1", chunk_index=0)],
+        query_embedding=[0.1, 0.2],
+    )
+
+    async def failing_on_sources(_sources: list[dict]) -> None:
+        raise exc_factory("redis publish failed")
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    with pytest.raises(exc_factory):
+        _ = [
+            item
+            async for item in use_case.execute(
+                AskCommand(question="예외 전파", on_sources=failing_on_sources)
+            )
+        ]

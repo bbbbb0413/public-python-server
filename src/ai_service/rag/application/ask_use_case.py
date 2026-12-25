@@ -2,9 +2,9 @@ import hashlib
 import inspect
 import json
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any, cast
+from typing import Any, TypeVar, cast
 
 from ai_service.core.config import Settings
 from ai_service.knowledge.schemas import SimilaritySearchResult
@@ -49,9 +49,12 @@ RAG_SECURITY_POLICY_CLAUSE = (
 
 _FILTERED_LINE_PATTERNS = FILTERED_LINE_PATTERNS
 _is_filtered_line = is_filtered_line
+_T = TypeVar("_T")
 
 
 class AskUseCase:
+    supports_structured_metadata_callbacks: bool = True
+
     def __init__(
         self,
         llm_gateway: LlmGatewayService,
@@ -105,7 +108,10 @@ class AskUseCase:
                 return
 
         if search_question != command.question:
-            yield f"__REWRITTEN_QUERY:{search_question}"
+            if command.on_rewritten_query is not None:
+                await self._invoke_callback(command.on_rewritten_query, search_question)
+            else:
+                yield f"__REWRITTEN_QUERY:{search_question}"
 
         hybrid_result = await self._hybrid_search.execute(
             HybridSearchCommand(search_question, command.top_k, command.use_hyde)
@@ -128,14 +134,17 @@ class AskUseCase:
                 }
                 for c in chunks
             ]
-            yield f"__SOURCES:{json.dumps(sources)}"
+            if command.on_sources is not None:
+                await self._invoke_callback(command.on_sources, sources)
+            else:
+                yield f"__SOURCES:{json.dumps(sources)}"
         else:
-            confidence = 0.0
-            missing: list[str] = []
-            meta_str = json.dumps(
-                {"confidence": confidence, "missing": missing}, ensure_ascii=False
-            )
-            yield f"__CONFIDENCE:{meta_str}"
+            confidence_meta: dict[str, Any] = {"confidence": 0.0, "missing": []}
+            if command.on_confidence is not None:
+                await self._invoke_callback(command.on_confidence, confidence_meta)
+            else:
+                meta_str = json.dumps(confidence_meta, ensure_ascii=False)
+                yield f"__CONFIDENCE:{meta_str}"
 
         prompt_template = await self._get_active_prompt.execute(RAG_PROMPT_NAME, command.user_id)
         prompt_fingerprint = self._build_prompt_fingerprint(prompt_template)
@@ -154,13 +163,23 @@ class AskUseCase:
             if chunks:
                 if await self._check_cancelled(command.is_cancelled):
                     return
-                yield await self._critique_meta(
-                    search_question,
-                    cached,
-                    chunks,
-                    tenant,
-                    on_progress=command.on_progress,
-                )
+                if command.on_confidence is not None:
+                    meta = await self._compute_critique_meta(
+                        search_question,
+                        cached,
+                        chunks,
+                        tenant,
+                        on_progress=command.on_progress,
+                    )
+                    await self._invoke_callback(command.on_confidence, meta)
+                else:
+                    yield await self._critique_meta(
+                        search_question,
+                        cached,
+                        chunks,
+                        tenant,
+                        on_progress=command.on_progress,
+                    )
             return
 
         can_use_semantic_cache = self._semantic_cache_enabled and not conversation_history
@@ -178,13 +197,23 @@ class AskUseCase:
                 if chunks:
                     if await self._check_cancelled(command.is_cancelled):
                         return
-                    yield await self._critique_meta(
-                        search_question,
-                        semantic_hit.answer,
-                        chunks,
-                        tenant,
-                        on_progress=command.on_progress,
-                    )
+                    if command.on_confidence is not None:
+                        meta = await self._compute_critique_meta(
+                            search_question,
+                            semantic_hit.answer,
+                            chunks,
+                            tenant,
+                            on_progress=command.on_progress,
+                        )
+                        await self._invoke_callback(command.on_confidence, meta)
+                    else:
+                        yield await self._critique_meta(
+                            search_question,
+                            semantic_hit.answer,
+                            chunks,
+                            tenant,
+                            on_progress=command.on_progress,
+                        )
                 return
 
         messages = await self._build_rag_messages(
@@ -249,13 +278,23 @@ class AskUseCase:
         if chunks:
             if await self._check_cancelled(command.is_cancelled):
                 return
-            yield await self._critique_meta(
-                search_question,
-                answer,
-                chunks,
-                tenant,
-                on_progress=command.on_progress,
-            )
+            if command.on_confidence is not None:
+                meta = await self._compute_critique_meta(
+                    search_question,
+                    answer,
+                    chunks,
+                    tenant,
+                    on_progress=command.on_progress,
+                )
+                await self._invoke_callback(command.on_confidence, meta)
+            else:
+                yield await self._critique_meta(
+                    search_question,
+                    answer,
+                    chunks,
+                    tenant,
+                    on_progress=command.on_progress,
+                )
 
     async def _get_llm_cache(self, cache_key: str) -> str | None:
         try:
@@ -304,14 +343,23 @@ class AskUseCase:
         except Exception:
             logger.warning("AskUseCase 시맨틱 캐시 저장 실패 (무시하고 계속 진행)", exc_info=True)
 
-    async def _critique_meta(
+    @staticmethod
+    async def _invoke_callback(
+        callback: Callable[[_T], Awaitable[None] | None],
+        payload: _T,
+    ) -> None:
+        res = callback(payload)
+        if inspect.isawaitable(res):
+            await res
+
+    async def _compute_critique_meta(
         self,
         question: str,
         answer: str,
         chunks: list[SimilaritySearchResult],
         tenant: str,
         on_progress: ProgressCallback | None = None,
-    ) -> str:
+    ) -> dict[str, Any]:
         confidence = 0.0
         critique_missing: list[str] = []
         if self._critique_generator is not None:
@@ -328,8 +376,24 @@ class AskUseCase:
                 )
                 confidence = 0.0
                 critique_missing = []
-        confidence_meta = json.dumps({"confidence": confidence, "missing": critique_missing})
-        return f"__CONFIDENCE:{confidence_meta}"
+        return {"confidence": confidence, "missing": critique_missing}
+
+    async def _critique_meta(
+        self,
+        question: str,
+        answer: str,
+        chunks: list[SimilaritySearchResult],
+        tenant: str,
+        on_progress: ProgressCallback | None = None,
+    ) -> str:
+        meta = await self._compute_critique_meta(
+            question,
+            answer,
+            chunks,
+            tenant,
+            on_progress=on_progress,
+        )
+        return f"__CONFIDENCE:{json.dumps(meta)}"
 
     @staticmethod
     async def _check_cancelled(callback: CancelCheckCallback | None) -> bool:

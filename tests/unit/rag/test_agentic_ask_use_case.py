@@ -2352,5 +2352,147 @@ async def test_agentic_ask_isolates_is_cancelled_callback_exception(
     assert any(record.levelname == "WARNING" for record in caplog.records)
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize("is_async_cb", [False, True])
+async def test_agentic_ask_delivers_sources_and_budget_exhausted_via_callbacks(
+    is_async_cb: bool,
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    chunk_iter1 = SimilaritySearchResult(
+        text="1회차 근거 문서",
+        score=0.85,
+        metadata=VectorDocumentMetadata(
+            document_id="doc-1",
+            file_name="iter1.pdf",
+            chunk_index=0,
+        ),
+    )
+    chunk_iter2 = SimilaritySearchResult(
+        text="2회차 근거 문서",
+        score=0.92,
+        metadata=VectorDocumentMetadata(
+            document_id="doc-2",
+            file_name="iter2.pdf",
+            chunk_index=1,
+        ),
+    )
+    mock_hybrid_search.execute.side_effect = [
+        HybridSearchResult(chunks=[chunk_iter1], query_embedding=[0.1, 0.2]),
+        HybridSearchResult(chunks=[chunk_iter2], query_embedding=[0.3, 0.4]),
+    ]
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=False,
+        missing=["추가 근거"],
+        next_query="추가 근거 검색",
+        confidence=0.45,
+    )
+
+    received_sources: list[list[dict]] = []
+    received_confidence: list[dict] = []
+
+    if is_async_cb:
+
+        async def on_sources(s: list[dict]) -> None:
+            received_sources.append(s)
+
+        async def on_confidence(m: dict) -> None:
+            received_confidence.append(m)
+
+    else:
+
+        def on_sources(s: list[dict]) -> None:
+            received_sources.append(s)
+
+        def on_confidence(m: dict) -> None:
+            received_confidence.append(m)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+    )
+
+    assert use_case.supports_structured_metadata_callbacks is True
+
+    # 1회차(3토큰) 후 2회차 생성 완료 시 누적 6토큰으로 예산 소진 유도
+    command = AgenticAskCommand(
+        question="다회차 출처 갱신 및 예산 소진 콜백 테스트",
+        budget=IterationBudget.of(max_iterations=3, token_budget=6, timeout_ms=5000),
+        confidence_threshold=0.8,
+        on_sources=on_sources,
+        on_confidence=on_confidence,
+    )
+
+    stream_items = [chunk async for chunk in use_case.execute(command)]
+
+    assert not any(
+        item.startswith(("__SOURCES:", "__CONFIDENCE:", "__REWRITTEN_QUERY:"))
+        for item in stream_items
+    )
+    assert "".join(stream_items) == "테스트 답변입니다.\n\n테스트 답변입니다."
+    assert len(received_sources) == 2
+    assert [s["fileName"] for s in received_sources[0]] == ["iter1.pdf"]
+    assert {s["fileName"] for s in received_sources[1]} == {"iter1.pdf", "iter2.pdf"}
+    assert received_confidence == [
+        {"confidence": 0.0, "missing": [], "isBudgetExhausted": True}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_propagates_metadata_callback_exceptions(
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[
+            SimilaritySearchResult(
+                text="근거",
+                score=0.9,
+                metadata=VectorDocumentMetadata(
+                    document_id="doc-1", file_name="guide.pdf", chunk_index=0
+                ),
+            )
+        ],
+        query_embedding=[0.1, 0.2],
+    )
+
+    async def failing_on_sources(_sources: list[dict]) -> None:
+        raise RuntimeError("publish sources error")
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+    )
+
+    command = AgenticAskCommand(
+        question="콜백 예외 전파 테스트",
+        budget=IterationBudget.of(max_iterations=1, token_budget=1000, timeout_ms=5000),
+        on_sources=failing_on_sources,
+    )
+
+    with pytest.raises(RuntimeError, match="publish sources error"):
+        _ = [chunk async for chunk in use_case.execute(command)]
+
+
 
 
