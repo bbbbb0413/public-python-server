@@ -2,9 +2,9 @@ import inspect
 import json
 import logging
 import time
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Awaitable, Callable
 from datetime import UTC, datetime
-from typing import Any
+from typing import Any, TypeVar
 
 from ai_service.knowledge.schemas import SimilaritySearchResult
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
@@ -41,9 +41,12 @@ MAX_SNIPPET_LENGTH = 300
 MAX_PREVIOUS_ANSWER_CHARS = 4000
 MAX_EVAL_CONTEXT_CHUNKS = 12
 MAX_EVAL_CONTEXT_CHARS = 1600
+_T = TypeVar("_T")
 
 
 class AgenticAskUseCase:
+    supports_structured_metadata_callbacks: bool = True
+
     def __init__(
         self,
         hybrid_search: HybridSearchUseCase,
@@ -163,7 +166,10 @@ class AgenticAskUseCase:
 
             if sources_updated:
                 sources = list(accumulated_sources.values())
-                yield f"__SOURCES:{json.dumps(sources)}"
+                if command.on_sources is not None:
+                    await self._invoke_callback(command.on_sources, sources)
+                else:
+                    yield f"__SOURCES:{json.dumps(sources)}"
 
             await self._emit_progress(
                 callback, iteration, "generating", last_confidence, last_missing
@@ -253,12 +259,15 @@ class AgenticAskUseCase:
             if budget_exhausted or command.budget.is_resource_exhausted(tokens_used, elapsed_ms):
                 last_confidence = 0.0
                 last_missing = []
-                confidence_meta = {
+                confidence_meta: dict[str, Any] = {
                     "confidence": 0.0,
                     "missing": [],
                     "isBudgetExhausted": True,
                 }
-                yield f"__CONFIDENCE:{json.dumps(confidence_meta)}"
+                if command.on_confidence is not None:
+                    await self._invoke_callback(command.on_confidence, confidence_meta)
+                else:
+                    yield f"__CONFIDENCE:{json.dumps(confidence_meta)}"
                 await self._emit_progress(
                     callback,
                     iteration,
@@ -340,6 +349,15 @@ class AgenticAskUseCase:
                 next_query=masked_query,
             )
             iteration += 1
+
+    @staticmethod
+    async def _invoke_callback(
+        callback: Callable[[_T], Awaitable[None] | None],
+        payload: _T,
+    ) -> None:
+        res = callback(payload)
+        if inspect.isawaitable(res):
+            await res
 
     @staticmethod
     async def _check_cancelled(callback: CancelCheckCallback | None) -> bool:
