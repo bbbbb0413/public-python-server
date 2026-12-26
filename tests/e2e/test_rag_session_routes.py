@@ -1185,6 +1185,148 @@ async def test_rename_session_validation_error() -> None:
         assert response_whitespace.json()["detail"] == "세션 제목은 비어 있을 수 없습니다."
 
 
+async def test_get_sessions_passes_bookmarked_true_and_false() -> None:
+    now = datetime.now(UTC)
+    bookmarked_session = ConversationSession.restore(
+        RestoreProps(
+            session_id="session-bm-1",
+            user_id="user-1",
+            title="북마크 세션",
+            turns=[TurnRecord(role="user", content="질문", created_at=now)],
+            created_at=now,
+            updated_at=now,
+            is_bookmarked=True,
+        )
+    )
+    unbookmarked_session = ConversationSession.restore(
+        RestoreProps(
+            session_id="session-unbm-1",
+            user_id="user-1",
+            title="일반 세션",
+            turns=[TurnRecord(role="user", content="질문", created_at=now)],
+            created_at=now,
+            updated_at=now,
+            is_bookmarked=False,
+        )
+    )
+
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_user_id = AsyncMock(return_value=[bookmarked_session])
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_true = await client.get("/rag/sessions?userId=user-1&bookmarked=true")
+
+    assert res_true.status_code == 200
+    body_true = res_true.json()
+    assert len(body_true) == 1
+    assert body_true[0]["sessionId"] == "session-bm-1"
+    assert body_true[0]["isBookmarked"] is True
+    repo_mock.find_by_user_id.assert_awaited_once_with(
+        "user-1", 1, 10, None, bookmarked=True
+    )
+
+    repo_mock.find_by_user_id = AsyncMock(return_value=[unbookmarked_session])
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_false = await client.get("/rag/sessions?userId=user-1&bookmarked=false")
+
+    assert res_false.status_code == 200
+    body_false = res_false.json()
+    assert len(body_false) == 1
+    assert body_false[0]["sessionId"] == "session-unbm-1"
+    assert body_false[0]["isBookmarked"] is False
+    repo_mock.find_by_user_id.assert_awaited_once_with(
+        "user-1", 1, 10, None, bookmarked=False
+    )
+
+
+async def test_get_sessions_passes_bookmarked_with_keyword_and_q() -> None:
+    now = datetime.now(UTC)
+    session = ConversationSession.restore(
+        RestoreProps(
+            session_id="session-refund-bm",
+            user_id="user-1",
+            title="환불 정책 문의",
+            turns=[TurnRecord(role="assistant", content="환불 규정 안내입니다.", created_at=now)],
+            created_at=now,
+            updated_at=now,
+            is_bookmarked=True,
+        )
+    )
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_user_id = AsyncMock(return_value=[session])
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_q = await client.get("/rag/sessions?userId=user-1&bookmarked=true&q=환불")
+
+    assert res_q.status_code == 200
+    assert res_q.json()[0]["sessionId"] == "session-refund-bm"
+    repo_mock.find_by_user_id.assert_awaited_once_with(
+        "user-1", 1, 10, "환불", bookmarked=True
+    )
+
+    repo_mock.find_by_user_id.reset_mock()
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        res_kw = await client.get(
+            "/rag/sessions?userId=user-1&bookmarked=false&keyword=환불"
+        )
+
+    assert res_kw.status_code == 200
+    repo_mock.find_by_user_id.assert_awaited_once_with(
+        "user-1", 1, 10, "환불", bookmarked=False
+    )
+
+
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        "bookmarked=invalid",
+        "bookmarked=notabool",
+        "page=0",
+        "page=-1",
+        "page=-2",
+        "limit=0",
+        "limit=-1",
+        "limit=-5",
+        "limit=101",
+    ],
+)
+async def test_get_sessions_rejects_invalid_bookmarked_and_pagination_with_422(
+    query_string: str,
+) -> None:
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_user_id = AsyncMock(return_value=[])
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(f"/rag/sessions?userId=user-1&{query_string}")
+
+    assert response.status_code == 422
+    repo_mock.find_by_user_id.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("page", "limit"), [(1, 1), (1, 100)])
+async def test_get_sessions_accepts_pagination_boundaries(page: int, limit: int) -> None:
+    repo_mock = MagicMock(spec=ConversationSessionRepository)
+    repo_mock.find_by_user_id = AsyncMock(return_value=[])
+    app.dependency_overrides[get_conversation_session_repository] = lambda: repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            f"/rag/sessions?userId=user-1&page={page}&limit={limit}"
+        )
+
+    assert response.status_code == 200
+    assert response.json() == []
+    repo_mock.find_by_user_id.assert_awaited_once_with("user-1", page, limit, None)
+
+
+
 
 
 

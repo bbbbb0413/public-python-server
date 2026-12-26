@@ -15,6 +15,13 @@ COLLECTION_NAME = "conversation_sessions"
 SESSION_TTL_SECONDS = 60 * 60 * 24 * 90
 
 
+def _validate_pagination(page: int, limit: int) -> None:
+    if page < 1:
+        raise ValueError("page는 1 이상이어야 합니다.")
+    if limit < 1:
+        raise ValueError("limit은 1 이상이어야 합니다.")
+
+
 class ConversationSessionRepository:
     def __init__(self, db: AsyncIOMotorDatabase[dict[str, Any]]) -> None:
         self._collection = db[COLLECTION_NAME]
@@ -51,12 +58,22 @@ class ConversationSessionRepository:
         return self._to_domain(record) if record else None
 
     async def find_by_user_id(
-        self, user_id: str, page: int, limit: int, keyword: str | None = None
+        self,
+        user_id: str,
+        page: int,
+        limit: int,
+        keyword: str | None = None,
+        bookmarked: bool | None = None,
     ) -> list[ConversationSession]:
+        _validate_pagination(page, limit)
         query: dict[str, Any] = {"userId": user_id}
         if keyword and keyword.strip():
             regex_cond = {"$regex": re.escape(keyword.strip()), "$options": "i"}
             query["$or"] = [{"title": regex_cond}, {"turns.content": regex_cond}]
+        if bookmarked is True:
+            query["isBookmarked"] = True
+        elif bookmarked is False:
+            query["isBookmarked"] = {"$ne": True}
         skip = (page - 1) * limit
         cursor = (
             self._collection.find(query).sort("updatedAt", -1).skip(skip).limit(limit)
@@ -230,6 +247,7 @@ class BookmarkRepository:
     async def find_by_user_id(
         self, user_id: str, page: int, limit: int, query: str | None = None
     ) -> list[dict[str, Any]]:
+        _validate_pagination(page, limit)
         filter_dict: dict[str, Any] = {"userId": user_id}
         if query and query.strip():
             regex = re.escape(query.strip())

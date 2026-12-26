@@ -275,5 +275,110 @@ async def test_세션삭제_선택적_리포지토리_없이도_정상동작한�
     session_repo.delete_by_id_for_user.assert_awaited_once_with("session-1", "user-1")
 
 
+async def test_목록조회_bookmarked_True이면_isBookmarked_True_조건을_추가한다() -> None:
+    repo, collection = _make_repo()
+    cursor_mock = MagicMock()
+    cursor_mock.sort.return_value = cursor_mock
+    cursor_mock.skip.return_value = cursor_mock
+    cursor_mock.limit.return_value = cursor_mock
+    cursor_mock.__aiter__.return_value = []
+    collection.find.return_value = cursor_mock
+
+    await repo.find_by_user_id("user-1", page=1, limit=10, bookmarked=True)
+
+    collection.find.assert_called_once_with({"userId": "user-1", "isBookmarked": True})
+
+
+async def test_목록조회_bookmarked_False이면_레거시문서포함_ne_True_조건을_추가한다() -> None:
+    repo, collection = _make_repo()
+    cursor_mock = MagicMock()
+    cursor_mock.sort.return_value = cursor_mock
+    cursor_mock.skip.return_value = cursor_mock
+    cursor_mock.limit.return_value = cursor_mock
+    cursor_mock.__aiter__.return_value = []
+    collection.find.return_value = cursor_mock
+
+    await repo.find_by_user_id("user-1", page=1, limit=10, bookmarked=False)
+
+    collection.find.assert_called_once_with(
+        {"userId": "user-1", "isBookmarked": {"$ne": True}}
+    )
+
+
+async def test_목록조회_bookmarked_None이면_isBookmarked_조건을_추가하지_않는다() -> None:
+    repo, collection = _make_repo()
+    cursor_mock = MagicMock()
+    cursor_mock.sort.return_value = cursor_mock
+    cursor_mock.skip.return_value = cursor_mock
+    cursor_mock.limit.return_value = cursor_mock
+    cursor_mock.__aiter__.return_value = []
+    collection.find.return_value = cursor_mock
+
+    await repo.find_by_user_id("user-1", page=1, limit=10, bookmarked=None)
+
+    collection.find.assert_called_once_with({"userId": "user-1"})
+
+
+async def test_목록조회_keyword와_bookmarked_조건을_AND로_함께_적용한다() -> None:
+    repo, collection = _make_repo()
+    cursor_mock = MagicMock()
+    cursor_mock.sort.return_value = cursor_mock
+    cursor_mock.skip.return_value = cursor_mock
+    cursor_mock.limit.return_value = cursor_mock
+    cursor_mock.__aiter__.return_value = []
+    collection.find.return_value = cursor_mock
+
+    regex_cond = {"$regex": "환불", "$options": "i"}
+
+    await repo.find_by_user_id("user-1", page=1, limit=10, keyword="환불", bookmarked=True)
+    collection.find.assert_called_once_with(
+        {
+            "userId": "user-1",
+            "$or": [{"title": regex_cond}, {"turns.content": regex_cond}],
+            "isBookmarked": True,
+        }
+    )
+
+    collection.find.reset_mock()
+    await repo.find_by_user_id("user-1", page=1, limit=10, keyword="환불", bookmarked=False)
+    collection.find.assert_called_once_with(
+        {
+            "userId": "user-1",
+            "$or": [{"title": regex_cond}, {"turns.content": regex_cond}],
+            "isBookmarked": {"$ne": True},
+        }
+    )
+
+
+async def test_세션서비스_목록조회가_bookmarked_여부에_따라_리포지토리를_호출한다() -> None:
+    repo = MagicMock(spec=ConversationSessionRepository)
+    repo.find_by_user_id = AsyncMock(return_value=[])
+    service = SessionService(repo)
+
+    await service.get_sessions("user-1", page=1, limit=10, keyword="환불", bookmarked=True)
+    repo.find_by_user_id.assert_awaited_once_with("user-1", 1, 10, "환불", bookmarked=True)
+
+    repo.find_by_user_id.reset_mock()
+    await service.get_sessions("user-1", page=1, limit=10, keyword=None, bookmarked=False)
+    repo.find_by_user_id.assert_awaited_once_with("user-1", 1, 10, None, bookmarked=False)
+
+    repo.find_by_user_id.reset_mock()
+    await service.get_sessions("user-1", page=1, limit=10, keyword="매출", bookmarked=None)
+    repo.find_by_user_id.assert_awaited_once_with("user-1", 1, 10, "매출")
+
+
+@pytest.mark.parametrize(("page", "limit"), [(0, 10), (-1, 10), (1, 0), (1, -10)])
+async def test_목록조회_잘못된_페이징값이면_ValueError를_발생시키고_쿼리를_실행하지_않는다(
+    page: int, limit: int
+) -> None:
+    repo, collection = _make_repo()
+
+    with pytest.raises(ValueError):
+        await repo.find_by_user_id("user-1", page=page, limit=limit)
+
+    collection.find.assert_not_called()
+
+
+
 
 
