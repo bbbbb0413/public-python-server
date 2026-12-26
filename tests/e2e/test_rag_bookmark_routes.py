@@ -349,5 +349,50 @@ async def test_create_bookmark_duplicate_turn_upserts_and_returns_existing_id() 
     assert called_doc["note"] == "중복 호출 시 갱신된 메모"
 
 
+@pytest.mark.parametrize(
+    "query_string",
+    [
+        "page=0",
+        "page=-1",
+        "page=-2",
+        "limit=0",
+        "limit=-1",
+        "limit=-5",
+        "limit=101",
+    ],
+)
+async def test_get_bookmarks_rejects_invalid_pagination_with_422(
+    query_string: str,
+) -> None:
+    bookmark_repo_mock = MagicMock(spec=BookmarkRepository)
+    bookmark_repo_mock.find_by_user_id = AsyncMock(return_value=[])
+    app.dependency_overrides[get_bookmark_repository] = lambda: bookmark_repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(f"/rag/bookmarks?userId=user-1&{query_string}")
+
+    assert response.status_code == 422
+    bookmark_repo_mock.find_by_user_id.assert_not_awaited()
+
+
+@pytest.mark.parametrize(("page", "limit"), [(1, 1), (1, 100)])
+async def test_get_bookmarks_accepts_pagination_boundaries(page: int, limit: int) -> None:
+    bookmark_repo_mock = MagicMock(spec=BookmarkRepository)
+    bookmark_repo_mock.find_by_user_id = AsyncMock(return_value=[])
+    app.dependency_overrides[get_bookmark_repository] = lambda: bookmark_repo_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get(
+            f"/rag/bookmarks?userId=user-1&page={page}&limit={limit}"
+        )
+
+    assert response.status_code == 200
+    assert response.json() == []
+    bookmark_repo_mock.find_by_user_id.assert_awaited_once_with("user-1", page, limit, None)
+
+
+
 
 

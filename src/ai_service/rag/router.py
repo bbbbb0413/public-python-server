@@ -18,6 +18,9 @@ from ai_service.rag.service import BookmarkNotFoundError, SessionNotFoundError
 DEFAULT_PAGE = 1
 DEFAULT_LIMIT = 10
 DEFAULT_BOOKMARK_LIMIT = 20
+MIN_PAGE = 1
+MIN_LIMIT = 1
+MAX_LIMIT = 100
 
 # 없는 세션/북마크와 남의 것에 같은 응답을 준다. 나누면 id 로 존재 여부를 알아낼 수 있다.
 NOT_FOUND_DETAIL = "대화 세션을 찾을 수 없습니다."
@@ -32,13 +35,16 @@ bookmarks_router = APIRouter(prefix="/rag/bookmarks", tags=["rag"])
 async def get_sessions(
     service: SessionServiceDep,
     user_id: str = Query(alias="userId"),
-    page: int = Query(default=DEFAULT_PAGE),
-    limit: int = Query(default=DEFAULT_LIMIT),
+    page: int = Query(default=DEFAULT_PAGE, ge=MIN_PAGE),
+    limit: int = Query(default=DEFAULT_LIMIT, ge=MIN_LIMIT, le=MAX_LIMIT),
     keyword: str | None = Query(default=None),
     q: str | None = Query(default=None),
+    bookmarked: bool | None = Query(default=None),
 ) -> list[SessionOut]:
     effective_keyword = keyword if keyword is not None else q
-    sessions = await service.get_sessions(user_id, page, limit, effective_keyword)
+    sessions = await service.get_sessions(
+        user_id, page, limit, effective_keyword, bookmarked=bookmarked
+    )
     return [SessionOut.from_domain(s, effective_keyword) for s in sessions]
 
 
@@ -160,8 +166,8 @@ async def delete_session(
 async def get_bookmarks(
     service: BookmarkServiceDep,
     user_id: str = Query(alias="userId"),
-    page: int = Query(default=DEFAULT_PAGE),
-    limit: int = Query(default=DEFAULT_BOOKMARK_LIMIT),
+    page: int = Query(default=DEFAULT_PAGE, ge=MIN_PAGE),
+    limit: int = Query(default=DEFAULT_BOOKMARK_LIMIT, ge=MIN_LIMIT, le=MAX_LIMIT),
     q: str | None = Query(default=None),
     keyword: str | None = Query(default=None),
 ) -> list[BookmarkItemOut]:

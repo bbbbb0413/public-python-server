@@ -37,9 +37,18 @@ class SessionService:
         self._feedback_repo = feedback_repo
 
     async def get_sessions(
-        self, user_id: str, page: int, limit: int, keyword: str | None = None
+        self,
+        user_id: str,
+        page: int,
+        limit: int,
+        keyword: str | None = None,
+        bookmarked: bool | None = None,
     ) -> list[ConversationSession]:
-        return await self._repo.find_by_user_id(user_id, page, limit, keyword)
+        if bookmarked is None:
+            return await self._repo.find_by_user_id(user_id, page, limit, keyword)
+        return await self._repo.find_by_user_id(
+            user_id, page, limit, keyword, bookmarked=bookmarked
+        )
 
     async def get_session(self, session_id: str, user_id: str) -> ConversationSession:
         session = await self._repo.find_by_id_for_user(session_id, user_id)

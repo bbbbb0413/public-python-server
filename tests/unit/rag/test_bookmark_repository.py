@@ -236,4 +236,18 @@ async def test_delete_by_session_for_user_calls_delete_many() -> None:
     )
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("page", "limit"), [(0, 10), (-1, 10), (1, 0), (1, -5)])
+async def test_find_by_user_id_invalid_pagination_raises_value_error(
+    page: int, limit: int
+) -> None:
+    repo, collection = _make_repo()
+
+    with pytest.raises(ValueError):
+        await repo.find_by_user_id(user_id="user-1", page=page, limit=limit)
+
+    collection.find.assert_not_called()
+
+
+
 
