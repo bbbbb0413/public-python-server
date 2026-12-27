@@ -267,3 +267,33 @@ async def test_get_breakers_deduplicates_when_primary_matches_default_chain() ->
     assert response.status_code == 200
     body = response.json()
     assert [item["model"] for item in body] == ["claude-sonnet-4-6"]
+
+
+@pytest.mark.parametrize(
+    ("provider", "extra_settings", "expected_primary"),
+    [
+        ("openai", {"openai_model": None}, "gpt-4o-mini"),
+        ("openai", {"openai_model": "   "}, "gpt-4o-mini"),
+        ("gemini", {"google_model": None}, "gemini-1.5-flash"),
+        ("gemini", {"google_model": "   "}, "gemini-1.5-flash"),
+    ],
+)
+async def test_get_breakers_exposes_provider_default_model_when_unset_or_blank(
+    provider: str, extra_settings: dict[str, str | None], expected_primary: str
+) -> None:
+    breaker = FakeCircuitBreaker()
+    app.dependency_overrides[get_circuit_breaker] = lambda: breaker
+    app.dependency_overrides[get_settings] = lambda: Settings(
+        llm_provider=provider,
+        llm_fallback_chain=None,
+        **extra_settings,  # type: ignore[arg-type]
+    )
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.get("/llm-gateway/breakers")
+
+    assert response.status_code == 200
+    body = response.json()
+    assert len(body) >= 1
+    assert body[0]["model"] == expected_primary
