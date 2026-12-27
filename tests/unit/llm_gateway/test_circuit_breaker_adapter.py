@@ -1,3 +1,5 @@
+import asyncio
+import logging
 from unittest.mock import AsyncMock
 
 import pytest
@@ -226,3 +228,48 @@ async def test_get_state_falls_back_to_closed_on_redis_read_error() -> None:
     assert snapshot.failure_count == 0
     assert snapshot.opened_at is None
     redis_client.hset.assert_not_called()
+
+
+@pytest.mark.parametrize("failing_method", ["hset", "expire"])
+async def test_record_success_fails_open_when_redis_write_fails(
+    failing_method: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    redis_client = AsyncMock()
+    redis_client.hgetall.return_value = {}
+    getattr(redis_client, failing_method).side_effect = ConnectionError(
+        f"redis {failing_method} failed"
+    )
+    adapter = CircuitBreakerAdapter(redis_client)
+
+    with caplog.at_level(logging.ERROR):
+        await adapter.record_success("model-a")
+
+    assert any("Circuit Breaker 상태 저장 실패" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("failing_method", ["hset", "expire"])
+async def test_record_failure_fails_open_when_redis_write_fails(
+    failing_method: str, caplog: pytest.LogCaptureFixture
+) -> None:
+    redis_client = AsyncMock()
+    redis_client.hgetall.return_value = {}
+    getattr(redis_client, failing_method).side_effect = ConnectionError(
+        f"redis {failing_method} failed"
+    )
+    adapter = CircuitBreakerAdapter(redis_client)
+
+    with caplog.at_level(logging.ERROR):
+        await adapter.record_failure("model-a")
+
+    assert any("Circuit Breaker 상태 저장 실패" in rec.message for rec in caplog.records)
+
+
+@pytest.mark.parametrize("method_name", ["record_success", "record_failure"])
+async def test_redis_write_propagates_cancelled_error(method_name: str) -> None:
+    redis_client = AsyncMock()
+    redis_client.hgetall.return_value = {}
+    redis_client.hset.side_effect = asyncio.CancelledError()
+    adapter = CircuitBreakerAdapter(redis_client)
+
+    with pytest.raises(asyncio.CancelledError):
+        await getattr(adapter, method_name)("model-a")
