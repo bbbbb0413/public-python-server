@@ -113,6 +113,68 @@ async def test_build_rag_composition_injects_critique_generator_into_ask_use_cas
         mock_ragas_eval_cls.assert_called_once()
         _, ragas_kwargs = mock_ragas_eval_cls.call_args
         assert ragas_kwargs.get("llm_gateway") is sentinel_llm_gateway
+        assert composition.llm_gateway_service is sentinel_llm_gateway
+
+
+@pytest.mark.asyncio
+async def test_build_rag_composition_exposes_real_llm_gateway_service_instance():
+    settings = Settings(
+        node_env="test",
+        qdrant_url="http://localhost:6333",
+        qdrant_api_key="key",
+        embedding_dimension=1536,
+    )
+    mongo_db_mock = MagicMock(spec=AsyncIOMotorDatabase)
+    mongo_db_mock.__getitem__.return_value = MagicMock()
+    redis_mock = MagicMock(spec=Redis)
+    redis_cb_mock = MagicMock(spec=Redis)
+
+    patches = [
+        "build_llm_provider",
+        "build_embedding_provider",
+        "CircuitBreakerAdapter",
+        "LlmCostLogRepository",
+        "CostTrackingService",
+        "LlmRoutingService",
+        "LangSmithTracingService",
+        "PromptTemplateRepository",
+        "PromptService",
+        "AsyncQdrantClient",
+        "QdrantVectorAdapter",
+        "QdrantTextSearchAdapter",
+        "HttpRerankerAdapter",
+        "HydeService",
+        "RrfFusionService",
+        "QueryDecomposer",
+        "HybridSearchUseCase",
+        "RedisLlmCacheAdapter",
+        "RedisSemanticCacheAdapter",
+        "ConversationSessionRepository",
+        "BookmarkRepository",
+        "ConversationalQueryRewriter",
+        "CritiqueGeneratorService",
+        "QueryRefinerService",
+        "AskUseCase",
+        "AgenticAskUseCase",
+        "RagasEvaluationRepository",
+        "RagasEvalService",
+    ]
+
+    with ExitStack() as stack:
+        mocks = {
+            name: stack.enter_context(patch(f"ai_service.rag.rag_composition.{name}"))
+            for name in patches
+        }
+        mocks["QdrantVectorAdapter"].return_value = AsyncMock()
+        mocks["RedisSemanticCacheAdapter"].return_value = AsyncMock()
+        mocks["ConversationSessionRepository"].return_value = AsyncMock()
+        mocks["BookmarkRepository"].return_value = AsyncMock()
+
+        composition = await build_rag_composition(
+            settings, mongo_db_mock, redis_mock, redis_cb_mock
+        )
+
+        assert isinstance(composition.llm_gateway_service, LlmGatewayService)
 
 
 @pytest.mark.asyncio

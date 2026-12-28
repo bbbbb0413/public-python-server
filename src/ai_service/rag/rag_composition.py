@@ -77,6 +77,7 @@ class RagComposition:
     llm_cache: RedisLlmCacheAdapter | Any | None = None
     semantic_cache: RedisSemanticCacheAdapter | Any | None = None
     reranker: HttpRerankerAdapter | Any | None = None
+    llm_gateway_service: LlmGatewayService | Any | None = None
 
 
 async def build_rag_composition(
@@ -206,4 +207,5 @@ async def build_rag_composition(
         llm_cache=llm_cache,
         semantic_cache=semantic_cache,
         reranker=reranker,
+        llm_gateway_service=llm_gateway_service,
     )
