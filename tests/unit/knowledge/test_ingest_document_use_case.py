@@ -14,6 +14,8 @@ from ai_service.knowledge.application.ingest_document_use_case import (
 )
 from ai_service.knowledge.repository import _to_point_id
 from ai_service.knowledge.schemas import Document, IngestDocumentCommand
+from ai_service.llm_gateway.application.fallback_service import AllFallbacksFailedError
+from ai_service.llm_gateway.schemas import GatewayCallCommand
 from ai_service.rag.schemas import GuardrailVerdict
 
 
@@ -1437,6 +1439,497 @@ async def test_ingest_document_cancel_callback_propagates_asyncio_cancelled_erro
 
     with pytest.raises(asyncio.CancelledError):
         await use_case.execute(command, is_cancelled=cancelled_task_check)
+
+
+def test_ingest_document_use_case_defines_gateway_and_progress_constants():
+    assert ingest_module.CONTEXTUAL_PREFIX_FEATURE == "knowledge-contextual-prefix"
+    assert ingest_module.DEFAULT_TENANT == "default"
+    assert ingest_module.CHUNK_PROGRESS_START == 45
+    assert ingest_module.CHUNK_PROGRESS_END == 65
+    assert ingest_module.EMBED_PROGRESS_START == 70
+    assert ingest_module.EMBED_PROGRESS_END == 85
+
+
+@pytest.mark.asyncio
+async def test_contextual_prefix_uses_llm_gateway_and_skips_raw_llm_provider(mock_dependencies):
+    captured_commands: list[GatewayCallCommand] = []
+
+    class FakeLlmGateway:
+        async def stream(self, command: GatewayCallCommand):
+            captured_commands.append(command)
+            yield "게이트웨이에서 "
+            yield "생성한 문맥 접두사입니다."
+
+    mock_dependencies["llm_provider"].stream = MagicMock(
+        side_effect=AssertionError("raw llm_provider.stream must not be called")
+    )
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=FakeLlmGateway(),
+    )
+
+    command = IngestDocumentCommand(
+        file_name="gateway_doc.txt",
+        mime_type="text/plain",
+        content=b"Gateway contextual embedding test content.",
+    )
+
+    result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    assert len(captured_commands) == 1
+    assert captured_commands[0].feature == "knowledge-contextual-prefix"
+    assert captured_commands[0].tenant == "default"
+    assert len(captured_commands[0].messages) == 1
+    mock_dependencies["llm_provider"].stream.assert_not_called()
+    embedded_inputs = mock_dependencies["embedding_provider"].embed.await_args.args[0]
+    assert embedded_inputs[0].startswith("게이트웨이에서 생성한 문맥 접두사입니다.\n\n")
+
+
+@pytest.mark.asyncio
+async def test_contextual_prefix_falls_back_to_llm_provider_when_gateway_is_none(
+    mock_dependencies,
+):
+    async def fake_provider_stream(messages):
+        yield "레거시 프로바이더 요약입니다."
+
+    mock_dependencies["llm_provider"].stream = fake_provider_stream
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=None,
+    )
+
+    command = IngestDocumentCommand(
+        file_name="legacy_provider.txt",
+        mime_type="text/plain",
+        content=b"Legacy provider contextual embedding content.",
+    )
+
+    result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    embedded_inputs = mock_dependencies["embedding_provider"].embed.await_args.args[0]
+    assert embedded_inputs[0].startswith("레거시 프로바이더 요약입니다.\n\n")
+
+
+@pytest.mark.asyncio
+async def test_contextual_prefix_falls_back_to_parent_anchor_when_both_gateway_and_provider_none(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=None,
+    )
+
+    content_text = "앵커 폴백 테스트용 본문 내용입니다."
+    command = IngestDocumentCommand(
+        file_name="no_llm.txt",
+        mime_type="text/plain",
+        content=content_text.encode("utf-8"),
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+    embedded_inputs = mock_dependencies["embedding_provider"].embed.await_args.args[0]
+    assert embedded_inputs[0].startswith(f"{content_text}\n\n")
+
+
+@pytest.mark.asyncio
+async def test_contextual_prefix_falls_back_to_parent_anchor_on_whitespace_response(
+    mock_dependencies, caplog: pytest.LogCaptureFixture
+):
+    class WhitespaceGateway:
+        async def stream(self, command: GatewayCallCommand):
+            yield "   "
+            yield "\n\t"
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=WhitespaceGateway(),
+    )
+
+    content_text = "공백 응답 시 부모 앵커로 폴백되는 본문입니다."
+    command = IngestDocumentCommand(
+        file_name="blank_prefix.txt",
+        mime_type="text/plain",
+        content=content_text.encode("utf-8"),
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+    embedded_inputs = mock_dependencies["embedding_provider"].embed.await_args.args[0]
+    assert embedded_inputs[0].startswith(f"{content_text}\n\n")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "chunk_error",
+    [
+        RuntimeError("transient LLM timeout"),
+        AllFallbacksFailedError(["gpt-4o", "gpt-4o-mini"]),
+    ],
+)
+async def test_contextual_prefix_isolates_single_chunk_error_and_completes_document(
+    mock_dependencies,
+    caplog: pytest.LogCaptureFixture,
+    chunk_error: Exception,
+):
+    call_index = 0
+
+    class PartiallyFailingGateway:
+        async def stream(self, command: GatewayCallCommand):
+            nonlocal call_index
+            call_index += 1
+            if call_index == 2:
+                raise chunk_error
+            yield f"청크 {call_index} 문맥 요약"
+
+    recorded_embed_batches: list[list[str]] = []
+
+    async def record_embed(texts: list[str]) -> list[list[float]]:
+        recorded_embed_batches.append(list(texts))
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(side_effect=record_embed)
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=PartiallyFailingGateway(),
+    )
+
+    command = IngestDocumentCommand(
+        file_name="partial_fail.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(3),
+    )
+
+    with caplog.at_level("WARNING"):
+        result = await use_case.execute(command)
+
+    assert result.status == "processed"
+    assert call_index == 3
+    assert len(recorded_embed_batches) == 3
+    assert all(text.startswith("청크 1 문맥 요약\n\n") for text in recorded_embed_batches[0])
+    assert all(
+        text.startswith("부모 청크 2의 본문 내용입니다.") for text in recorded_embed_batches[1]
+    )
+    assert all(text.startswith("청크 3 문맥 요약\n\n") for text in recorded_embed_batches[2])
+    upserted_docs = mock_dependencies["vector_store"].upsert.await_args.args[0]
+    assert len(upserted_docs) == sum(len(batch) for batch in recorded_embed_batches)
+    assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_contextual_prefix_propagates_asyncio_cancelled_error(mock_dependencies):
+    class CancellingGateway:
+        async def stream(self, command: GatewayCallCommand):
+            raise asyncio.CancelledError()
+            yield ""  # pragma: no cover
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=CancellingGateway(),
+    )
+
+    command = IngestDocumentCommand(
+        file_name="cancelled_prefix.txt",
+        mime_type="text/plain",
+        content=b"Single chunk content.",
+    )
+
+    with pytest.raises(asyncio.CancelledError):
+        await use_case.execute(command)
+
+    mock_dependencies["embedding_provider"].embed.assert_not_called()
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_single_chunk_with_contextual_embeddings_keeps_four_progress_events(
+    mock_dependencies,
+):
+    class SimpleGateway:
+        async def stream(self, command: GatewayCallCommand):
+            yield "단일 청크 요약"
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=SimpleGateway(),
+    )
+
+    progress_events: list[tuple[str, int]] = []
+
+    async def on_progress(step: str, progress: int) -> None:
+        progress_events.append((step, progress))
+
+    command = IngestDocumentCommand(
+        file_name="single_contextual.txt",
+        mime_type="text/plain",
+        content=b"Single parent chunk content.",
+    )
+
+    result = await use_case.execute(command, on_progress=on_progress)
+
+    assert result.status == "processed"
+    assert progress_events == [
+        ("extract", 20),
+        ("chunk", 45),
+        ("embed", 70),
+        ("index", 90),
+    ]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("parent_count", "contextual_enabled"),
+    [
+        (3, True),
+        (3, False),
+        (40, True),
+        (40, False),
+    ],
+)
+async def test_multi_chunk_progress_is_strictly_monotonic_and_bounded(
+    mock_dependencies,
+    parent_count: int,
+    contextual_enabled: bool,
+):
+    class SimpleGateway:
+        async def stream(self, command: GatewayCallCommand):
+            yield "청크 문맥 요약"
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=lambda texts: [[0.1, 0.2, 0.3] for _ in texts]
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=contextual_enabled,
+        llm_gateway=SimpleGateway(),
+    )
+
+    progress_events: list[tuple[str, int]] = []
+
+    async def on_progress(step: str, progress: int) -> None:
+        progress_events.append((step, progress))
+
+    command = IngestDocumentCommand(
+        file_name=f"multi_{parent_count}.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(parent_count),
+    )
+
+    result = await use_case.execute(command, on_progress=on_progress)
+
+    assert result.status == "processed"
+    assert progress_events[0] == ("extract", 20)
+    assert progress_events[-1] == ("index", 90)
+
+    values = [progress for _, progress in progress_events]
+    assert values == sorted(values)
+    assert len(values) == len(set(values))
+    assert all(0 <= v <= 90 for v in values)
+
+    chunk_progress = [p for step, p in progress_events if step == "chunk"]
+    embed_progress = [p for step, p in progress_events if step == "embed"]
+
+    if contextual_enabled:
+        assert chunk_progress[0] == 45
+        assert chunk_progress[-1] == 65
+        assert len(chunk_progress) > 1
+        assert all(45 <= p <= 65 for p in chunk_progress)
+    else:
+        assert chunk_progress == [45]
+
+    assert embed_progress[0] == 70
+    assert embed_progress[-1] == 85
+    assert len(embed_progress) > 1
+    assert all(70 <= p <= 85 for p in embed_progress)
+
+    if parent_count == 3 and contextual_enabled:
+        assert progress_events == [
+            ("extract", 20),
+            ("chunk", 45),
+            ("chunk", 51),
+            ("chunk", 58),
+            ("chunk", 65),
+            ("embed", 70),
+            ("embed", 75),
+            ("embed", 80),
+            ("embed", 85),
+            ("index", 90),
+        ]
+
+
+@pytest.mark.asyncio
+async def test_multi_chunk_cancelled_mid_embedding_stops_emitting_progress_events(
+    mock_dependencies,
+):
+    cancelled = False
+    embed_calls = 0
+
+    async def embed_and_cancel_on_second(texts: list[str]) -> list[list[float]]:
+        nonlocal cancelled, embed_calls
+        embed_calls += 1
+        if embed_calls == 2:
+            cancelled = True
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(
+        side_effect=embed_and_cancel_on_second
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=False,
+    )
+
+    progress_events: list[tuple[str, int]] = []
+
+    async def on_progress(step: str, progress: int) -> None:
+        progress_events.append((step, progress))
+
+    command = IngestDocumentCommand(
+        file_name="cancel_mid_embed.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(3),
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(
+            command,
+            on_progress=on_progress,
+            is_cancelled=lambda: cancelled,
+        )
+
+    assert embed_calls == 2
+    assert progress_events == [
+        ("extract", 20),
+        ("chunk", 45),
+        ("embed", 70),
+        ("embed", 75),
+    ]
+
+
+@pytest.mark.asyncio
+async def test_multi_chunk_cancelled_mid_contextual_prefix_stops_emitting_progress_events(
+    mock_dependencies,
+):
+    cancelled = False
+    stream_calls = 0
+
+    class CancelOnSecondGateway:
+        async def stream(self, command: GatewayCallCommand):
+            nonlocal cancelled, stream_calls
+            stream_calls += 1
+            if stream_calls == 2:
+                cancelled = True
+            yield f"요약 {stream_calls}"
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=None,
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=CancelOnSecondGateway(),
+    )
+
+    progress_events: list[tuple[str, int]] = []
+
+    async def on_progress(step: str, progress: int) -> None:
+        progress_events.append((step, progress))
+
+    command = IngestDocumentCommand(
+        file_name="cancel_mid_prefix.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(3),
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(
+            command,
+            on_progress=on_progress,
+            is_cancelled=lambda: cancelled,
+        )
+
+    assert stream_calls == 2
+    assert progress_events == [
+        ("extract", 20),
+        ("chunk", 45),
+        ("chunk", 51),
+    ]
+    mock_dependencies["embedding_provider"].embed.assert_not_called()
 
 
 

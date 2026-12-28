@@ -26,8 +26,9 @@ async def build_knowledge_composition(
     mongo_db: AsyncIOMotorDatabase[dict[str, object]],
     llm_cache: Any | None = None,
     semantic_cache: Any | None = None,
+    llm_gateway: Any | None = None,
 ) -> KnowledgeComposition:
-    llm_provider = build_llm_provider(settings)
+    llm_provider = None if llm_gateway is not None else build_llm_provider(settings)
     embedding_provider = build_embedding_provider(settings)
 
     qdrant_client = AsyncQdrantClient(url=settings.qdrant_url, api_key=settings.qdrant_api_key)
@@ -46,6 +47,7 @@ async def build_knowledge_composition(
         contextual_embeddings_enabled=settings.contextual_embeddings_enabled,
         llm_cache=llm_cache,
         semantic_cache=semantic_cache,
+        llm_gateway=llm_gateway,
     )
 
     return KnowledgeComposition(

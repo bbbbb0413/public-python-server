@@ -65,6 +65,7 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.mongo_db,
         llm_cache=rag_composition.llm_cache,
         semantic_cache=rag_composition.semantic_cache,
+        llm_gateway=rag_composition.llm_gateway_service,
     )
     app.state.vector_store = knowledge_composition.vector_store
     app.state.ingest_use_case = knowledge_composition.ingest_use_case

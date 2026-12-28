@@ -22,7 +22,8 @@ from ai_service.knowledge.schemas import (
     VectorDocument,
     VectorDocumentMetadata,
 )
-from ai_service.llm_gateway.schemas import LlmMessage
+from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
+from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 from ai_service.rag.application.filter.rag_content_validator import RagContentValidator
 
 logger = logging.getLogger(__name__)
@@ -60,6 +61,12 @@ CONTEXT_PREFIX_LOOKAHEAD = 100
 PARENT_ANCHOR_LENGTH = 100
 DOC_SAMPLE_LENGTH = 200
 OFFSET_PROBE_LENGTH = 50
+CONTEXTUAL_PREFIX_FEATURE = "knowledge-contextual-prefix"
+DEFAULT_TENANT = "default"
+CHUNK_PROGRESS_START = 45
+CHUNK_PROGRESS_END = 65
+EMBED_PROGRESS_START = 70
+EMBED_PROGRESS_END = 85
 _CANCELLED_MESSAGE = "문서 인제스트가 취소되었습니다."
 
 CancelCheckCallback = Callable[[], bool | Awaitable[bool]]
@@ -80,11 +87,13 @@ class IngestDocumentUseCase:
         contextual_embeddings_enabled: bool = False,
         llm_cache: Any | None = None,
         semantic_cache: Any | None = None,
+        llm_gateway: LlmGatewayService | Any | None = None,
     ) -> None:
         self._document_repo = document_repo
         self._vector_store = vector_store
         self._embedding_provider = embedding_provider
         self._llm_provider = llm_provider
+        self._llm_gateway = llm_gateway
         self._rag_validator = rag_validator
         self._contextual_embeddings_enabled = contextual_embeddings_enabled
         self._llm_cache = llm_cache
@@ -272,6 +281,10 @@ class IngestDocumentUseCase:
             )
             return False
 
+    @staticmethod
+    def _compute_loop_progress(completed: int, total: int, start: int, end: int) -> int:
+        return start + (completed * (end - start)) // total
+
     async def _build_vector_docs(
         self,
         raw_text: str,
@@ -281,12 +294,14 @@ class IngestDocumentUseCase:
         is_cancelled: CancelCheckCallback | None = None,
     ) -> list[VectorDocument]:
         if on_progress:
-            await on_progress("chunk", 45)
+            await on_progress("chunk", CHUNK_PROGRESS_START)
         parent_texts = self._split_by_paragraph_first(raw_text)
         parent_offsets = self._compute_chunk_offsets(raw_text, parent_texts)
+        total_parents = len(parent_texts)
 
         if self._contextual_embeddings_enabled:
             context_prefixes: list[str] = []
+            last_chunk_progress = CHUNK_PROGRESS_START
             for i, parent_text in enumerate(parent_texts):
                 if await self._check_cancelled(is_cancelled):
                     raise IngestCancelledError(_CANCELLED_MESSAGE)
@@ -294,14 +309,27 @@ class IngestDocumentUseCase:
                     file_name, raw_text, parent_text, parent_offsets[i]
                 )
                 context_prefixes.append(prefix)
+                if on_progress and total_parents > 1:
+                    next_progress = self._compute_loop_progress(
+                        i + 1, total_parents, CHUNK_PROGRESS_START, CHUNK_PROGRESS_END
+                    )
+                    if next_progress > last_chunk_progress:
+                        if await self._check_cancelled(is_cancelled):
+                            raise IngestCancelledError(_CANCELLED_MESSAGE)
+                        await on_progress("chunk", next_progress)
+                        last_chunk_progress = next_progress
         else:
             context_prefixes = ["" for _ in parent_texts]
 
+        if await self._check_cancelled(is_cancelled):
+            raise IngestCancelledError(_CANCELLED_MESSAGE)
+
         if on_progress:
-            await on_progress("embed", 70)
+            await on_progress("embed", EMBED_PROGRESS_START)
 
         vector_docs: list[VectorDocument] = []
         global_child_index = 0
+        last_embed_progress = EMBED_PROGRESS_START
 
         for pi, parent_text in enumerate(parent_texts):
             if await self._check_cancelled(is_cancelled):
@@ -353,11 +381,29 @@ class IngestDocumentUseCase:
                 )
                 global_child_index += 1
 
+            if on_progress and total_parents > 1:
+                next_progress = self._compute_loop_progress(
+                    pi + 1, total_parents, EMBED_PROGRESS_START, EMBED_PROGRESS_END
+                )
+                if next_progress > last_embed_progress:
+                    if await self._check_cancelled(is_cancelled):
+                        raise IngestCancelledError(_CANCELLED_MESSAGE)
+                    await on_progress("embed", next_progress)
+                    last_embed_progress = next_progress
+
         return vector_docs
 
     async def _generate_contextual_prefix(
         self, doc_title: str, full_text: str, chunk_text: str, chunk_offset: int
     ) -> str:
+        if self._llm_gateway is None and self._llm_provider is None:
+            logger.warning(
+                "Contextual Prefix 생성용 LLM 게이트웨이/프로바이더가 없어 "
+                "parent_anchor로 폴백합니다: doc_title=%s",
+                doc_title,
+            )
+            return ""
+
         context_start = max(0, chunk_offset - CONTEXT_PREFIX_LOOKBACK)
         context_end = min(len(full_text), chunk_offset + len(chunk_text) + CONTEXT_PREFIX_LOOKAHEAD)
         local_context = full_text[context_start:context_end]
@@ -381,8 +427,39 @@ class IngestDocumentUseCase:
             )
         ]
 
-        tokens = [token async for token in self._llm_provider.stream(messages)]
-        return "".join(tokens).strip()
+        try:
+            if self._llm_gateway is not None:
+                command = GatewayCallCommand(
+                    messages=messages,
+                    feature=CONTEXTUAL_PREFIX_FEATURE,
+                    tenant=DEFAULT_TENANT,
+                )
+                tokens = [token async for token in self._llm_gateway.stream(command)]
+            else:
+                tokens = [token async for token in self._llm_provider.stream(messages)]
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            logger.warning(
+                "Contextual Prefix 생성 실패로 parent_anchor로 폴백합니다: "
+                "doc_title=%s, offset=%d",
+                doc_title,
+                chunk_offset,
+                exc_info=True,
+            )
+            return ""
+
+        prefix = "".join(tokens).strip()
+        if not prefix:
+            logger.warning(
+                "Contextual Prefix 응답이 비어 있어 parent_anchor로 폴백합니다: "
+                "doc_title=%s, offset=%d",
+                doc_title,
+                chunk_offset,
+            )
+            return ""
+
+        return prefix
 
     def _split_by_paragraph_first(self, text: str) -> list[str]:
         segments = [s for s in re.split(r"\f|\n\n", text) if s.strip()]
@@ -441,7 +518,13 @@ class IngestDocumentUseCase:
 
 
 __all__ = [
+    "CHUNK_PROGRESS_END",
+    "CHUNK_PROGRESS_START",
+    "CONTEXTUAL_PREFIX_FEATURE",
     "CancelCheckCallback",
+    "DEFAULT_TENANT",
+    "EMBED_PROGRESS_END",
+    "EMBED_PROGRESS_START",
     "IngestCancelledError",
     "IngestDocumentUseCase",
 ]
