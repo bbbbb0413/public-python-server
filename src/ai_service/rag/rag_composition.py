@@ -78,6 +78,9 @@ class RagComposition:
     semantic_cache: RedisSemanticCacheAdapter | Any | None = None
     reranker: HttpRerankerAdapter | Any | None = None
     llm_gateway_service: LlmGatewayService | Any | None = None
+    qdrant_client: Any | None = None
+    llm_cache_redis: Any | None = None
+    semantic_cache_redis: Any | None = None
 
 
 async def build_rag_composition(
@@ -208,4 +211,7 @@ async def build_rag_composition(
         semantic_cache=semantic_cache,
         reranker=reranker,
         llm_gateway_service=llm_gateway_service,
+        qdrant_client=qdrant_client,
+        llm_cache_redis=llm_cache_redis,
+        semantic_cache_redis=semantic_cache_redis,
     )

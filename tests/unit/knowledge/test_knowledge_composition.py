@@ -269,3 +269,98 @@ async def test_main_lifespan_wires_llm_gateway_to_knowledge_composition() -> Non
             mock_build_knowledge.assert_awaited_once()
             _, kwargs = mock_build_knowledge.await_args
             assert kwargs.get("llm_gateway") is sentinel_llm_gateway
+
+
+@pytest.mark.asyncio
+async def test_build_knowledge_composition_exposes_qdrant_client() -> None:
+    settings = Settings(
+        node_env="test",
+        qdrant_url="http://localhost:6333",
+        qdrant_api_key="key",
+        embedding_dimension=1536,
+    )
+    mongo_db_mock = MagicMock(spec=AsyncIOMotorDatabase)
+
+    patches = [
+        "build_llm_provider",
+        "build_embedding_provider",
+        "AsyncQdrantClient",
+        "QdrantVectorAdapter",
+        "DocumentRepository",
+        "RagContentValidator",
+        "IngestDocumentUseCase",
+    ]
+
+    with ExitStack() as stack:
+        mocks = {
+            name: stack.enter_context(
+                patch(f"ai_service.knowledge.knowledge_composition.{name}")
+            )
+            for name in patches
+        }
+        sentinel_qdrant_client = MagicMock(name="knowledge_qdrant_client")
+        mocks["AsyncQdrantClient"].return_value = sentinel_qdrant_client
+        mocks["QdrantVectorAdapter"].return_value = AsyncMock()
+
+        composition = await build_knowledge_composition(settings, mongo_db_mock)
+
+        assert composition.qdrant_client is sentinel_qdrant_client
+
+
+@pytest.mark.asyncio
+async def test_main_lifespan_closes_knowledge_qdrant_client_and_handles_missing_close() -> None:
+    test_app = FastAPI()
+    mock_knowledge_qdrant = MagicMock()
+    mock_knowledge_qdrant.close = AsyncMock()
+    rag_comp = MagicMock(
+        llm_cache=MagicMock(),
+        semantic_cache=MagicMock(),
+        reranker=None,
+        llm_cache_redis=None,
+        semantic_cache_redis=None,
+        qdrant_client=None,
+    )
+    knowledge_comp = MagicMock(
+        vector_store=MagicMock(),
+        ingest_use_case=MagicMock(),
+        qdrant_client=mock_knowledge_qdrant,
+    )
+
+    mock_mongo_client = MagicMock()
+    mock_mongo_client.__getitem__.return_value = MagicMock()
+    mock_redis = AsyncMock()
+    mock_redis_cb = AsyncMock()
+
+    with ExitStack() as stack:
+        stack.enter_context(
+            patch("ai_service.main.get_settings", return_value=Settings(node_env="test"))
+        )
+        stack.enter_context(
+            patch("ai_service.main.AsyncIOMotorClient", return_value=mock_mongo_client)
+        )
+        stack.enter_context(
+            patch("ai_service.main.Redis", side_effect=[mock_redis, mock_redis_cb])
+        )
+        stack.enter_context(
+            patch("ai_service.main.build_rag_composition", new=AsyncMock(return_value=rag_comp))
+        )
+        stack.enter_context(
+            patch(
+                "ai_service.main.build_knowledge_composition",
+                new=AsyncMock(return_value=knowledge_comp),
+            )
+        )
+        stack.enter_context(
+            patch("ai_service.main.AskRequestedConsumer", return_value=AsyncMock())
+        )
+        stack.enter_context(
+            patch("ai_service.main.IngestRequestedConsumer", return_value=AsyncMock())
+        )
+
+        async with lifespan(test_app):
+            pass
+
+    mock_knowledge_qdrant.close.assert_awaited_once()
+    mock_mongo_client.close.assert_called_once()
+    mock_redis.aclose.assert_awaited_once()
+    mock_redis_cb.aclose.assert_awaited_once()

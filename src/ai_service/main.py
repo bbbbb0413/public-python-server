@@ -1,3 +1,4 @@
+import inspect
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -25,6 +26,24 @@ from ai_service.rag.rag_composition import build_rag_composition
 from ai_service.rag.router import router as rag_router
 
 logger = logging.getLogger(__name__)
+
+
+async def _safe_close_resource(resource: Any, method_name: str, label: str) -> None:
+    if resource is None:
+        return
+    close_fn = getattr(resource, method_name, None)
+    if not callable(close_fn):
+        return
+    try:
+        result = close_fn()
+        if inspect.isawaitable(result):
+            await result
+    except Exception:
+        logger.warning(
+            "%s 정리 중 오류가 발생했습니다.",
+            label,
+            exc_info=True,
+        )
 
 
 @asynccontextmanager
@@ -80,19 +99,34 @@ async def lifespan(app: FastAPI) -> AsyncIterator[None]:
     finally:
         await ask_requested_consumer.stop()
         await ingest_requested_consumer.stop()
-        reranker = getattr(rag_composition, "reranker", None)
-        reranker_aclose = getattr(reranker, "aclose", None)
-        if callable(reranker_aclose):
-            try:
-                await reranker_aclose()
-            except Exception:
-                logger.warning(
-                    "리랭커 HTTP 클라이언트 정리 중 오류가 발생했습니다.",
-                    exc_info=True,
-                )
-        mongo_client.close()
-        await redis_client.aclose()
-        await redis_cb_client.aclose()
+        await _safe_close_resource(
+            getattr(rag_composition, "reranker", None),
+            "aclose",
+            "리랭커 HTTP 클라이언트",
+        )
+        await _safe_close_resource(
+            getattr(rag_composition, "llm_cache_redis", None),
+            "aclose",
+            "LLM 캐시 Redis 클라이언트",
+        )
+        await _safe_close_resource(
+            getattr(rag_composition, "semantic_cache_redis", None),
+            "aclose",
+            "시맨틱 캐시 Redis 클라이언트",
+        )
+        await _safe_close_resource(
+            getattr(rag_composition, "qdrant_client", None),
+            "close",
+            "RAG Qdrant 클라이언트",
+        )
+        await _safe_close_resource(
+            getattr(knowledge_composition, "qdrant_client", None),
+            "close",
+            "지식베이스 Qdrant 클라이언트",
+        )
+        await _safe_close_resource(mongo_client, "close", "MongoDB 클라이언트")
+        await _safe_close_resource(redis_client, "aclose", "Redis 클라이언트")
+        await _safe_close_resource(redis_cb_client, "aclose", "서킷 브레이커 Redis 클라이언트")
 
 
 app = FastAPI(title="AI Service", version="0.1.0", lifespan=lifespan)

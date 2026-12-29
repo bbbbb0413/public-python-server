@@ -438,15 +438,16 @@ async def test_ask_requested_consumer_complex_multiple_iterations_publishes_late
         "isBudgetExhausted": False,
     }
 
-    session_repo_mock.update.assert_awaited_once()
-    updated_session = session_repo_mock.update.await_args[0][0]
-    assert len(updated_session.turns) == 2
-    assert updated_session.turns[0].iterations is None
-    assert updated_session.turns[1].role == "assistant"
-    assert updated_session.turns[1].content == "개선된 2회차 최종 답변입니다."
-    assert updated_session.turns[1].confidence == 0.95
-    assert updated_session.turns[1].missing == []
-    assert updated_session.turns[1].iterations == 2
+    session_repo_mock.persist.assert_awaited_once()
+    session_repo_mock.update.assert_not_awaited()
+    persisted_session = session_repo_mock.persist.await_args[0][0]
+    assert len(persisted_session.turns) == 2
+    assert persisted_session.turns[0].iterations is None
+    assert persisted_session.turns[1].role == "assistant"
+    assert persisted_session.turns[1].content == "개선된 2회차 최종 답변입니다."
+    assert persisted_session.turns[1].confidence == 0.95
+    assert persisted_session.turns[1].missing == []
+    assert persisted_session.turns[1].iterations == 2
 
 
 @pytest.mark.asyncio
@@ -2057,6 +2058,499 @@ async def test_ask_requested_consumer_isolates_redis_cancel_check_exception(
     assert len(done_calls) == 1
     assert "data" not in done_calls[0].args[1]
     assert any(record.levelname == "WARNING" for record in caplog.records)
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_new_session_simple_lazy_persist_and_session_before_done():
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    captured_commands = []
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_ask_execute(command) -> AsyncIterator[str]:
+        captured_commands.append(command)
+        yield "첫번째 "
+        yield "답변입니다."
+
+    ask_use_case_mock.execute.side_effect = fake_ask_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(side_effect=lambda session: session)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="test-job-new-simple",
+            user_id="user-1",
+            question="새 대화 단순 질문",
+            session_id=None,
+        )
+    )
+
+    assert len(captured_commands) == 1
+    assert captured_commands[0].session_id is None
+
+    session_repo_mock.find_by_id.assert_not_awaited()
+    session_repo_mock.persist.assert_awaited_once()
+    session_repo_mock.update.assert_not_awaited()
+
+    persisted: ConversationSession = session_repo_mock.persist.await_args[0][0]
+    assert len(persisted.turns) == 2
+    assert persisted.turns[0].role == "user"
+    assert persisted.turns[0].content == "새 대화 단순 질문"
+    assert persisted.turns[1].role == "assistant"
+    assert persisted.turns[1].content == "첫번째 답변입니다."
+
+    events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    session_indices = [i for i, e in enumerate(events) if e.get("type") == "session"]
+    token_indices = [i for i, e in enumerate(events) if e.get("type") == "token"]
+    done_indices = [i for i, e in enumerate(events) if e.get("type") == "done"]
+    assert len(session_indices) == 1
+    assert len(done_indices) == 1
+    assert events[session_indices[0]]["data"] == persisted.get_session_id()
+    assert max(token_indices) < session_indices[0] < done_indices[0]
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_new_session_complex_lazy_persist_and_none_session_id():
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    captured_commands = []
+    agentic_use_case_mock = MagicMock(spec=AgenticAskUseCase)
+
+    async def fake_agentic_execute(command) -> AsyncIterator[str]:
+        captured_commands.append(command)
+        yield "복합 신규 답변입니다."
+
+    agentic_use_case_mock.execute.side_effect = fake_agentic_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "complex"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(side_effect=lambda session: session)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=MagicMock(spec=AskUseCase),
+        agentic_ask_use_case=agentic_use_case_mock,
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="test-job-new-complex",
+            user_id="user-1",
+            question="새 대화 복합 질문",
+            session_id=None,
+        )
+    )
+
+    assert len(captured_commands) == 1
+    assert captured_commands[0].session_id is None
+
+    session_repo_mock.persist.assert_awaited_once()
+    session_repo_mock.update.assert_not_awaited()
+    persisted: ConversationSession = session_repo_mock.persist.await_args[0][0]
+    assert len(persisted.turns) == 2
+    assert persisted.turns[1].content == "복합 신규 답변입니다."
+
+    events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    session_indices = [i for i, e in enumerate(events) if e.get("type") == "session"]
+    token_indices = [i for i, e in enumerate(events) if e.get("type") == "token"]
+    done_indices = [i for i, e in enumerate(events) if e.get("type") == "done"]
+    assert len(session_indices) == 1
+    assert events[session_indices[0]]["data"] == persisted.get_session_id()
+    assert max(token_indices) < session_indices[0] < done_indices[0]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fail_after_first_token", [False, True])
+async def test_ask_requested_consumer_new_session_exception_skips_persist_and_session_event(
+    fail_after_first_token: bool,
+):
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_failing_execute(_command) -> AsyncIterator[str]:
+        if fail_after_first_token:
+            yield "부분 토큰 "
+        raise RuntimeError("RAG pipeline failure")
+
+    ask_use_case_mock.execute.side_effect = fake_failing_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(side_effect=lambda session: session)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    raw_payload = json.dumps(
+        {
+            "jobId": "test-job-new-error",
+            "userId": "user-1",
+            "question": "실패하는 첫 질문",
+        }
+    ).encode("utf-8")
+    await consumer._handle_record(raw_payload)
+
+    session_repo_mock.persist.assert_not_awaited()
+    session_repo_mock.update.assert_not_awaited()
+
+    events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    assert not any(e.get("type") == "session" for e in events)
+    error_events = [e for e in events if e.get("type") == "error"]
+    assert len(error_events) == 1
+    assert "RAG pipeline failure" in error_events[0]["data"]
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_new_session_empty_uncancelled_skips_persist_and_session():
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_empty_execute(_command) -> AsyncIterator[str]:
+        if False:
+            yield ""
+
+    ask_use_case_mock.execute.side_effect = fake_empty_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(side_effect=lambda session: session)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="test-job-new-empty",
+            user_id="user-1",
+            question="빈 응답 질문",
+            session_id=None,
+        )
+    )
+
+    session_repo_mock.persist.assert_not_awaited()
+    session_repo_mock.update.assert_not_awaited()
+
+    events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    assert not any(e.get("type") == "session" for e in events)
+    assert any(e.get("type") == "done" for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("cancel_side_effect", "expected_content"),
+    [
+        ([b"1"], "답변 생성이 중단되었습니다."),
+        ([None, b"1", b"1"], "부분 답변 "),
+    ],
+)
+async def test_ask_requested_consumer_new_session_cancelled_persists_once_with_done_flag(
+    cancel_side_effect: list[bytes | None],
+    expected_content: str,
+):
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(side_effect=cancel_side_effect)
+
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_ask_execute(_command) -> AsyncIterator[str]:
+        yield "부분 답변 "
+        yield "나머지 답변"
+
+    ask_use_case_mock.execute.side_effect = fake_ask_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(side_effect=lambda session: session)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="test-job-new-cancel",
+            user_id="user-1",
+            question="취소된 첫 질문",
+            session_id=None,
+        )
+    )
+
+    session_repo_mock.persist.assert_awaited_once()
+    session_repo_mock.update.assert_not_awaited()
+    persisted: ConversationSession = session_repo_mock.persist.await_args[0][0]
+    assert len(persisted.turns) == 2
+    assert persisted.turns[1].content == expected_content
+    assert persisted.turns[1].is_cancelled is True
+
+    events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    session_indices = [i for i, e in enumerate(events) if e.get("type") == "session"]
+    done_indices = [i for i, e in enumerate(events) if e.get("type") == "done"]
+    assert len(session_indices) == 1
+    assert len(done_indices) == 1
+    assert session_indices[0] < done_indices[0]
+    assert events[session_indices[0]]["data"] == persisted.get_session_id()
+    done_data = json.loads(events[done_indices[0]]["data"])
+    assert done_data["isCancelled"] is True
+
+
+@pytest.mark.asyncio
+async def test_ask_requested_consumer_existing_session_publishes_early_and_skips_update_on_error():
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    captured_commands = []
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_failing_execute(command) -> AsyncIterator[str]:
+        captured_commands.append(command)
+        raise RuntimeError("existing session error")
+        yield ""
+
+    ask_use_case_mock.execute.side_effect = fake_failing_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    existing_session = ConversationSession.create("user-1", "이전 질문").append_turn(
+        "이전 질문", "이전 답변"
+    )
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=existing_session)
+    session_repo_mock.persist = AsyncMock(return_value=existing_session)
+    session_repo_mock.update = AsyncMock(return_value=existing_session)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    raw_payload = json.dumps(
+        {
+            "jobId": "test-job-existing-error",
+            "userId": "user-1",
+            "question": "후속 질문",
+            "sessionId": existing_session.get_session_id(),
+        }
+    ).encode("utf-8")
+    await consumer._handle_record(raw_payload)
+
+    assert len(captured_commands) == 1
+    assert captured_commands[0].session_id == existing_session.get_session_id()
+    session_repo_mock.persist.assert_not_awaited()
+    session_repo_mock.update.assert_not_awaited()
+
+    events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    assert events[0] == {"type": "session", "data": existing_session.get_session_id()}
+    assert any(e.get("type") == "error" for e in events)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("session_id", "user_id"),
+    [
+        ("non-existent-session", "user-1"),
+        (None, ""),
+    ],
+)
+async def test_ask_requested_consumer_missing_session_or_empty_user_skips_session_persistence(
+    session_id: str | None,
+    user_id: str,
+):
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(return_value=None)
+
+    captured_commands = []
+    ask_use_case_mock = MagicMock(spec=AskUseCase)
+
+    async def fake_ask_execute(command) -> AsyncIterator[str]:
+        captured_commands.append(command)
+        yield "응답입니다."
+
+    ask_use_case_mock.execute.side_effect = fake_ask_execute
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    session_repo_mock = MagicMock(spec=ConversationSessionRepository)
+    session_repo_mock.find_by_id = AsyncMock(return_value=None)
+    session_repo_mock.persist = AsyncMock(side_effect=lambda session: session)
+    session_repo_mock.update = AsyncMock(return_value=None)
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case_mock,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=SecretPiiScanner(),
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo_mock,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="test-job-boundary",
+            user_id=user_id,
+            question="경계 테스트 질문",
+            session_id=session_id,
+        )
+    )
+
+    assert len(captured_commands) == 1
+    assert captured_commands[0].session_id is None
+    if session_id is not None:
+        session_repo_mock.find_by_id.assert_awaited_once_with(session_id)
+    else:
+        session_repo_mock.find_by_id.assert_not_awaited()
+    session_repo_mock.persist.assert_not_awaited()
+    session_repo_mock.update.assert_not_awaited()
+
+    events = [call.args[1] for call in redis_mock.xadd.await_args_list]
+    assert not any(e.get("type") == "session" for e in events)
+    assert any(e.get("type") == "done" for e in events)
 
 
 
