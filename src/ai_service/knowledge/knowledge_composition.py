@@ -19,6 +19,7 @@ class KnowledgeComposition:
     ingest_use_case: IngestDocumentUseCase
     document_repo: DocumentRepository | Any
     vector_store: QdrantVectorAdapter | Any
+    qdrant_client: Any | None = None
 
 
 async def build_knowledge_composition(
@@ -54,6 +55,7 @@ async def build_knowledge_composition(
         ingest_use_case=ingest_use_case,
         document_repo=document_repo,
         vector_store=vector_store,
+        qdrant_client=qdrant_client,
     )
 
 

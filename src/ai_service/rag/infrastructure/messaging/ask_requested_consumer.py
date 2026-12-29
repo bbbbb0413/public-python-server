@@ -103,9 +103,12 @@ class AskRequestedConsumer:
                 )
                 return
 
-        session = await self._resolve_session(message)
-        if session is not None:
+        session, is_new_session = await self._resolve_session(message)
+        if session is not None and not is_new_session:
             await self._publisher.publish_session(message.job_id, session.get_session_id())
+        existing_session_id = (
+            session.get_session_id() if (session is not None and not is_new_session) else None
+        )
 
         complexity = composition.query_complexity_router.route(message.question)
         use_hyde = (
@@ -235,7 +238,7 @@ class AskRequestedConsumer:
                     conversation_history=message.conversation_history,
                     use_hyde=use_hyde,
                     on_progress=on_progress,
-                    session_id=session.get_session_id() if session else None,
+                    session_id=existing_session_id,
                     on_contexts=on_contexts,
                     is_cancelled=check_cancelled,
                     on_sources=on_sources,
@@ -260,7 +263,7 @@ class AskRequestedConsumer:
                     use_hyde=use_hyde,
                     user_id=message.user_id,
                     conversation_history=message.conversation_history,
-                    session_id=session.get_session_id() if session else None,
+                    session_id=existing_session_id,
                     on_progress=on_simple_progress,
                     on_contexts=on_contexts,
                     is_cancelled=check_cancelled,
@@ -380,7 +383,14 @@ class AskRequestedConsumer:
                 is_budget_exhausted=is_budget_exhausted,
                 rewritten_query=last_rewritten_query,
             )
-            await composition.session_repo.update(updated)
+            if is_new_session:
+                persisted = await composition.session_repo.persist(updated)
+                if persisted is not None:
+                    await self._publisher.publish_session(
+                        message.job_id, persisted.get_session_id()
+                    )
+            else:
+                await composition.session_repo.update(updated)
 
         done_data: dict[str, Any] | None = None
         if last_confidence is not None and last_missing is not None:
@@ -441,15 +451,16 @@ class AskRequestedConsumer:
                     exc_info=True,
                 )
 
-    async def _resolve_session(self, message: AskRequestedMessage) -> ConversationSession | None:
+    async def _resolve_session(
+        self, message: AskRequestedMessage
+    ) -> tuple[ConversationSession | None, bool]:
         session_repo = self._composition.session_repo
 
         if message.session_id:
-            return await session_repo.find_by_id(message.session_id)
+            return await session_repo.find_by_id(message.session_id), False
         if message.user_id:
-            session = ConversationSession.create(message.user_id, message.question)
-            return await session_repo.persist(session)
-        return None
+            return ConversationSession.create(message.user_id, message.question), True
+        return None, False
 
     @staticmethod
     def _should_use_hyde(question: str, max_words: int) -> bool:
