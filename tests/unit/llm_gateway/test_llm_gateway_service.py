@@ -1,5 +1,6 @@
 import asyncio
 import json
+import logging
 import math
 from collections.abc import AsyncIterator, Sequence
 from unittest.mock import AsyncMock, MagicMock
@@ -18,7 +19,10 @@ from ai_service.llm_gateway.application.fallback_service import (
     PartialStreamFailedError,
     StreamChunk,
 )
-from ai_service.llm_gateway.application.langsmith_tracing_service import LlmRunParams
+from ai_service.llm_gateway.application.langsmith_tracing_service import (
+    LangSmithTracingService,
+    LlmRunParams,
+)
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.application.llm_routing_service import LlmRoutingService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage, LlmOptions
@@ -353,3 +357,124 @@ async def test_ask_consumer_publishes_error_and_skips_done_on_partial_stream_fai
     assert "model-a" in error_events[0]["data"]
     assert done_events == []
     assert llm.called_models == ["model-a"]
+
+
+async def test_stream_retains_and_cleans_up_langsmith_background_tasks() -> None:
+    release = asyncio.Event()
+    recorded_runs: list[LlmRunParams] = []
+
+    class SlowFakeTracing:
+        async def log_llm_run(self, params: LlmRunParams) -> None:
+            await release.wait()
+            recorded_runs.append(params)
+
+    llm = FakeLlmProvider({"primary": ["ok"]})
+    breaker = FakeCircuitBreaker()
+    fallback = FallbackService(llm, breaker)
+    cost_repo = FakeLlmCostLogRepository()
+    cost_tracking = CostTrackingService(cost_repo, {})
+    routing = LlmRoutingService(Settings(llm_provider="ollama", ollama_model="primary"))
+    service = LlmGatewayService(
+        fallback,
+        cost_tracking,
+        routing,
+        langsmith_tracing=SlowFakeTracing(),  # type: ignore[arg-type]
+    )
+
+    command = GatewayCallCommand(
+        messages=[LlmMessage(role="user", content="hi")], feature="qa", tenant="tenant-a"
+    )
+    answer = await _collect_stream(service, command)
+
+    assert answer == "ok"
+    assert len(service._background_tasks) == 1
+
+    release.set()
+    await service.wait_background_tasks()
+
+    assert service._background_tasks == set()
+    assert len(recorded_runs) == 1
+    assert recorded_runs[0].feature == "qa"
+    assert recorded_runs[0].tenant == "tenant-a"
+
+
+async def test_wait_background_tasks_isolates_langsmith_error_and_cleans_up(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class FailingClient:
+        def create_run(self, **kwargs: object) -> None:
+            raise ConnectionError("langsmith unreachable")
+
+        def update_run(self, run_id: str, **kwargs: object) -> None:
+            return None
+
+    tracing = LangSmithTracingService(
+        Settings(langsmith_tracing=True, langsmith_api_key="ls-key"),
+        client_factory=lambda _: FailingClient(),
+    )
+    llm = FakeLlmProvider({"primary": ["응답"]})
+    fallback = FallbackService(llm, FakeCircuitBreaker())
+    cost_repo = FakeLlmCostLogRepository()
+    cost_tracking = CostTrackingService(cost_repo, {})
+    routing = LlmRoutingService(Settings(llm_provider="ollama", ollama_model="primary"))
+    service = LlmGatewayService(fallback, cost_tracking, routing, langsmith_tracing=tracing)
+
+    command = GatewayCallCommand(
+        messages=[LlmMessage(role="user", content="hi")], feature="qa", tenant="default"
+    )
+    with caplog.at_level(logging.WARNING):
+        answer = await _collect_stream(service, command)
+        await service.wait_background_tasks()
+
+    assert answer == "응답"
+    assert service._background_tasks == set()
+    assert any("LangSmith 기록 실패" in record.getMessage() for record in caplog.records)
+
+
+async def test_wait_background_tasks_noop_when_no_tasks() -> None:
+    llm = FakeLlmProvider({"primary": ["ok"]})
+    fallback = FallbackService(llm, FakeCircuitBreaker())
+    cost_tracking = CostTrackingService(FakeLlmCostLogRepository(), {})
+    routing = LlmRoutingService(Settings(llm_provider="ollama", ollama_model="primary"))
+    service = LlmGatewayService(fallback, cost_tracking, routing)
+
+    await service.wait_background_tasks()
+
+    assert service._background_tasks == set()
+
+
+@pytest.mark.parametrize(
+    ("tracing_enabled", "api_key"),
+    [(False, "ls-key"), (True, None)],
+)
+async def test_stream_with_disabled_langsmith_skips_client_and_cleans_up_tasks(
+    tracing_enabled: bool,
+    api_key: str | None,
+) -> None:
+    factory_called = False
+
+    def failing_if_called(_: str) -> object:
+        nonlocal factory_called
+        factory_called = True
+        raise AssertionError("비활성 상태에서 SDK 클라이언트가 호출되면 안 됩니다")
+
+    tracing = LangSmithTracingService(
+        Settings(langsmith_tracing=tracing_enabled, langsmith_api_key=api_key),
+        client_factory=failing_if_called,  # type: ignore[arg-type]
+    )
+    llm = FakeLlmProvider({"primary": ["정상"]})
+    fallback = FallbackService(llm, FakeCircuitBreaker())
+    cost_tracking = CostTrackingService(FakeLlmCostLogRepository(), {})
+    routing = LlmRoutingService(Settings(llm_provider="ollama", ollama_model="primary"))
+    service = LlmGatewayService(fallback, cost_tracking, routing, langsmith_tracing=tracing)
+
+    command = GatewayCallCommand(
+        messages=[LlmMessage(role="user", content="hi")], feature="qa", tenant="default"
+    )
+    answer = await _collect_stream(service, command)
+    await asyncio.sleep(0)
+    await service.wait_background_tasks()
+
+    assert answer == "정상"
+    assert factory_called is False
+    assert service._background_tasks == set()
