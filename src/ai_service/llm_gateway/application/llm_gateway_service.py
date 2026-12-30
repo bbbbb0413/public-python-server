@@ -30,6 +30,7 @@ class LlmGatewayService:
         self._cost_tracking = cost_tracking
         self._routing = routing
         self._langsmith_tracing = langsmith_tracing
+        self._background_tasks: set[asyncio.Task[None]] = set()
 
     async def stream(self, command: GatewayCallCommand) -> AsyncIterator[str]:
         chain = self._routing.resolve_chain(command.preferred_model)
@@ -69,7 +70,7 @@ class LlmGatewayService:
         )
 
         if self._langsmith_tracing is not None:
-            asyncio.create_task(  # noqa: RUF006 - 완료를 기다리지 않는 fire-and-forget 트레이싱
+            task = asyncio.create_task(
                 self._langsmith_tracing.log_llm_run(
                     LlmRunParams(
                         name="llm-gateway",
@@ -84,3 +85,13 @@ class LlmGatewayService:
                     )
                 )
             )
+            self._background_tasks.add(task)
+            task.add_done_callback(self._background_tasks.discard)
+
+    async def wait_background_tasks(self) -> None:
+        tasks = list(self._background_tasks)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+            for task in tasks:
+                if task.done():
+                    self._background_tasks.discard(task)
