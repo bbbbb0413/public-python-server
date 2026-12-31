@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from redis.asyncio import Redis
@@ -170,7 +170,7 @@ async def test_acceptance_criteria_1_grounded_high_confidence(qa_settings: Setti
 
     # 1. Critique 비평 생성 호출 검증
     mock_critique_generator.generate.assert_awaited_once_with(
-        "가이드 질문", "가이드에 따른 답변입니다.", chunks, "default"
+        "가이드 질문", "가이드에 따른 답변입니다.", chunks, "default", is_cancelled=ANY
     )
 
     # 2. done 이벤트 페이로드 검증

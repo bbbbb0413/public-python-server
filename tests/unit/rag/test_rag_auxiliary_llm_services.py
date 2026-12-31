@@ -52,6 +52,47 @@ def _make_gateway(
     return mock_gateway
 
 
+class _TrackingStream:
+    def __init__(
+        self,
+        tokens: list[str],
+        *,
+        on_first_token: object | None = None,
+    ) -> None:
+        self._tokens = tokens
+        self._index = 0
+        self._on_first_token = on_first_token
+        self.pulled: list[str] = []
+        self.closed = False
+
+    def __aiter__(self) -> "_TrackingStream":
+        return self
+
+    async def __anext__(self) -> str:
+        if self._index >= len(self._tokens):
+            raise StopAsyncIteration
+        token = self._tokens[self._index]
+        self._index += 1
+        self.pulled.append(token)
+        if self._index == 1 and callable(self._on_first_token):
+            self._on_first_token()
+        return token
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+def _make_tracking_gateway(
+    tokens: list[str],
+    *,
+    on_first_token: object | None = None,
+) -> tuple[MagicMock, _TrackingStream]:
+    stream = _TrackingStream(tokens, on_first_token=on_first_token)
+    mock_gateway = MagicMock(spec=LlmGatewayService)
+    mock_gateway.stream.side_effect = lambda _cmd: stream
+    return mock_gateway, stream
+
+
 class TestConversationalQueryRewriter:
     async def test_정상_재작성_시_게이트웨이_feature와_기본_tenant를_전달한다(self) -> None:
         captured: list[GatewayCallCommand] = []
@@ -134,6 +175,84 @@ class TestConversationalQueryRewriter:
         with pytest.raises(asyncio.CancelledError):
             await rewriter.rewrite("그것 자세히 알려줘", history)
 
+    async def test_호출_전_취소_시_LLM을_호출하지_않고_경고_없이_원문을_반환한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        gateway = _make_gateway(["호출되면 안 됨"])
+        rewriter = ConversationalQueryRewriter(gateway)
+        history = [{"role": "user", "content": "이전 질문"}]
+
+        with caplog.at_level(logging.WARNING):
+            result = await rewriter.rewrite(
+                "그것 자세히 알려줘", history, is_cancelled=lambda: True
+            )
+
+        assert result == "그것 자세히 알려줘"
+        gateway.stream.assert_not_called()
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_스트림_첫_토큰_후_취소_시_즉시_종료하고_aclose를_호출한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cancelled = False
+
+        def mark_cancelled() -> None:
+            nonlocal cancelled
+            cancelled = True
+
+        gateway, stream = _make_tracking_gateway(
+            ["토큰1 ", "토큰2 ", "토큰3"], on_first_token=mark_cancelled
+        )
+        rewriter = ConversationalQueryRewriter(gateway)
+        history = [{"role": "user", "content": "이전 질문"}]
+
+        with caplog.at_level(logging.WARNING):
+            result = await rewriter.rewrite(
+                "그것 자세히 알려줘", history, is_cancelled=lambda: cancelled
+            )
+
+        assert result == "그것 자세히 알려줘"
+        assert stream.pulled == ["토큰1 "]
+        assert stream.closed is True
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_취소_콜백_CancelledError는_전파하고_스트림을_정리한다(self) -> None:
+        call_count = 0
+
+        async def cancelling_cb() -> bool:
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise asyncio.CancelledError()
+            return False
+
+        gateway, stream = _make_tracking_gateway(["토큰1", "토큰2", "토큰3"])
+        rewriter = ConversationalQueryRewriter(gateway)
+        history = [{"role": "user", "content": "이전 질문"}]
+
+        with pytest.raises(asyncio.CancelledError):
+            await rewriter.rewrite("그것 자세히 알려줘", history, is_cancelled=cancelling_cb)
+
+        assert stream.closed is True
+
+    async def test_취소_콜백_예외는_Fail_Open으로_경고_후_정상_재작성을_완료한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def broken_cb() -> bool:
+            raise RuntimeError("redis timeout")
+
+        gateway = _make_gateway(["산업안전보건법 ", "적용 대상"])
+        rewriter = ConversationalQueryRewriter(gateway)
+        history = [{"role": "user", "content": "이전 질문"}]
+
+        with caplog.at_level(logging.WARNING):
+            result = await rewriter.rewrite(
+                "그것 적용 대상 알려줘", history, is_cancelled=broken_cb
+            )
+
+        assert result == "산업안전보건법 적용 대상"
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
 
 class TestHydeService:
     async def test_정상_호출_시_게이트웨이_feature와_기본_tenant를_전달하고_공백을_정리한다(
@@ -210,6 +329,86 @@ class TestHydeService:
         with pytest.raises(asyncio.CancelledError):
             await service.generate_hypothetical_document("연차 휴가 사용 규정")
 
+    async def test_호출_전_취소_시_LLM을_호출하지_않고_경고_없이_None과_빈문자열을_반환한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        gateway = _make_gateway(["호출되면 안 됨"])
+        service = HydeService(gateway)
+
+        with caplog.at_level(logging.WARNING):
+            doc = await service.generate_hypothetical_document(
+                "연차 휴가 사용 규정", is_cancelled=lambda: True
+            )
+            raw = await service.generate_hypothetical(
+                "연차 휴가 사용 규정", is_cancelled=lambda: True
+            )
+
+        assert doc is None
+        assert raw == ""
+        gateway.stream.assert_not_called()
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_스트림_첫_토큰_후_취소_시_즉시_종료하고_aclose를_호출한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cancelled = False
+
+        def mark_cancelled() -> None:
+            nonlocal cancelled
+            cancelled = True
+
+        gateway, stream = _make_tracking_gateway(
+            ["가설1 ", "가설2 ", "가설3"], on_first_token=mark_cancelled
+        )
+        service = HydeService(gateway)
+
+        with caplog.at_level(logging.WARNING):
+            result = await service.generate_hypothetical_document(
+                "연차 휴가 사용 규정", is_cancelled=lambda: cancelled
+            )
+
+        assert result is None
+        assert stream.pulled == ["가설1 "]
+        assert stream.closed is True
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_취소_콜백_CancelledError는_전파하고_스트림을_정리한다(self) -> None:
+        call_count = 0
+
+        async def cancelling_cb() -> bool:
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise asyncio.CancelledError()
+            return False
+
+        gateway, stream = _make_tracking_gateway(["가설1", "가설2", "가설3"])
+        service = HydeService(gateway)
+
+        with pytest.raises(asyncio.CancelledError):
+            await service.generate_hypothetical_document(
+                "연차 휴가 사용 규정", is_cancelled=cancelling_cb
+            )
+
+        assert stream.closed is True
+
+    async def test_취소_콜백_예외는_Fail_Open으로_경고_후_정상_가설문서를_반환한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def broken_cb() -> bool:
+            raise RuntimeError("redis timeout")
+
+        gateway = _make_gateway(["가설 ", "문서입니다."])
+        service = HydeService(gateway)
+
+        with caplog.at_level(logging.WARNING):
+            result = await service.generate_hypothetical_document(
+                "연차 휴가 사용 규정", is_cancelled=broken_cb
+            )
+
+        assert result == "가설 문서입니다."
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
 
 class TestQueryDecomposer:
     async def test_정상_분해_시_게이트웨이_feature와_기본_tenant를_전달하고_최대_개수로_절단한다(
@@ -282,3 +481,79 @@ class TestQueryDecomposer:
 
         with pytest.raises(asyncio.CancelledError):
             await decomposer.decompose("A 그리고 B는 어떻게 되나요?")
+
+    async def test_호출_전_취소_시_LLM을_호출하지_않고_경고_없이_빈_리스트를_반환한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        gateway = _make_gateway(["- 호출되면 안 됨"])
+        decomposer = QueryDecomposer(gateway)
+
+        with caplog.at_level(logging.WARNING):
+            result = await decomposer.decompose(
+                "A 그리고 B는 어떻게 되나요?", is_cancelled=lambda: True
+            )
+
+        assert result == []
+        gateway.stream.assert_not_called()
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_스트림_첫_토큰_후_취소_시_즉시_종료하고_aclose를_호출한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        cancelled = False
+
+        def mark_cancelled() -> None:
+            nonlocal cancelled
+            cancelled = True
+
+        gateway, stream = _make_tracking_gateway(
+            ["- 질문1\n", "- 질문2\n", "- 질문3"], on_first_token=mark_cancelled
+        )
+        decomposer = QueryDecomposer(gateway)
+
+        with caplog.at_level(logging.WARNING):
+            result = await decomposer.decompose(
+                "A 그리고 B는 어떻게 되나요?", is_cancelled=lambda: cancelled
+            )
+
+        assert result == []
+        assert stream.pulled == ["- 질문1\n"]
+        assert stream.closed is True
+        assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+    async def test_취소_콜백_CancelledError는_전파하고_스트림을_정리한다(self) -> None:
+        call_count = 0
+
+        async def cancelling_cb() -> bool:
+            nonlocal call_count
+            call_count += 1
+            if call_count >= 2:
+                raise asyncio.CancelledError()
+            return False
+
+        gateway, stream = _make_tracking_gateway(["- 질문1\n", "- 질문2\n", "- 질문3"])
+        decomposer = QueryDecomposer(gateway)
+
+        with pytest.raises(asyncio.CancelledError):
+            await decomposer.decompose(
+                "A 그리고 B는 어떻게 되나요?", is_cancelled=cancelling_cb
+            )
+
+        assert stream.closed is True
+
+    async def test_취소_콜백_예외는_Fail_Open으로_경고_후_정상_분해를_완료한다(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        async def broken_cb() -> bool:
+            raise RuntimeError("redis timeout")
+
+        gateway = _make_gateway(["- 서브 A\n", "- 서브 B"])
+        decomposer = QueryDecomposer(gateway)
+
+        with caplog.at_level(logging.WARNING):
+            result = await decomposer.decompose(
+                "A 그리고 B는 어떻게 되나요?", is_cancelled=broken_cb
+            )
+
+        assert result == ["서브 A", "서브 B"]
+        assert any(r.levelno == logging.WARNING for r in caplog.records)

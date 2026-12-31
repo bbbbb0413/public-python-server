@@ -2094,7 +2094,9 @@ async def test_agentic_ask_cancels_before_first_iteration_search(
     mock_query_rewriter = AsyncMock(spec=ConversationalQueryRewriter)
     mock_query_rewriter.is_follow_up.return_value = True
 
-    async def fake_rewrite(_question: str, _history: list[dict[str, str]]) -> str:
+    async def fake_rewrite(
+        _question: str, _history: list[dict[str, str]], **_kwargs: object
+    ) -> str:
         nonlocal cancelled
         cancelled = True
         return "재작성된 질문"
@@ -2492,6 +2494,183 @@ async def test_agentic_ask_propagates_metadata_callback_exceptions(
 
     with pytest.raises(RuntimeError, match="publish sources error"):
         _ = [chunk async for chunk in use_case.execute(command)]
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_propagates_is_cancelled_to_rewrite_search_and_critique(
+    mock_hybrid_search: AsyncMock,
+    mock_llm_gateway: MagicMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_critique_generator: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    chunk = SimilaritySearchResult(
+        text="근거 문서",
+        score=0.9,
+        metadata=VectorDocumentMetadata(document_id="doc-1", file_name="doc.pdf", chunk_index=0),
+    )
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=[chunk], query_embedding=[0.1, 0.2]
+    )
+    mock_query_rewriter = AsyncMock(spec=ConversationalQueryRewriter)
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.return_value = "재작성된 복합 질문"
+    mock_critique_generator.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.92
+    )
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=mock_hybrid_search,
+        llm_gateway=mock_llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=mock_critique_generator,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        query_rewriter=mock_query_rewriter,
+    )
+
+    def check_cb() -> bool:
+        return False
+
+    history = [{"role": "user", "content": "이전 질문"}]
+    command = AgenticAskCommand(
+        question="그것 상세히",
+        budget=IterationBudget.of(max_iterations=2, token_budget=1000, timeout_ms=5000),
+        conversation_history=history,
+        is_cancelled=check_cb,
+    )
+    _ = [item async for item in use_case.execute(command)]
+
+    mock_query_rewriter.rewrite.assert_awaited_once_with(
+        "그것 상세히", history, is_cancelled=check_cb
+    )
+    search_cmd = mock_hybrid_search.execute.await_args.args[0]
+    assert search_cmd.is_cancelled is check_cb
+    mock_critique_generator.generate.assert_awaited_once_with(
+        "재작성된 복합 질문",
+        "테스트 답변입니다.",
+        [chunk],
+        "default",
+        is_cancelled=check_cb,
+    )
+
+
+@pytest.mark.asyncio
+async def test_agentic_ask_cancels_mid_real_critique_stream_closes_stream_and_stops_immediately(
+    mock_get_active_prompt: AsyncMock,
+    mock_query_refiner: MagicMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    from ai_service.core.config import Settings
+    from ai_service.rag.application.hyde_service import HydeService
+    from ai_service.rag.application.query_decomposer_service import QueryDecomposer
+    from ai_service.rag.application.rrf_fusion_service import RrfFusionService
+
+    cancelled = False
+    critique_closed = False
+    critique_pulled: list[str] = []
+    events: list[dict] = []
+
+    class TrackingCritiqueStream:
+        def __init__(self, tokens: list[str]) -> None:
+            self._tokens = tokens
+            self._idx = 0
+
+        def __aiter__(self) -> "TrackingCritiqueStream":
+            return self
+
+        async def __anext__(self) -> str:
+            nonlocal cancelled
+            if self._idx >= len(self._tokens):
+                raise StopAsyncIteration
+            tok = self._tokens[self._idx]
+            self._idx += 1
+            critique_pulled.append(tok)
+            if self._idx == 1:
+                cancelled = True
+            return tok
+
+        async def aclose(self) -> None:
+            nonlocal critique_closed
+            critique_closed = True
+
+    llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    def stream_dispatch(cmd):
+        if cmd.feature == "rag-critique":
+            return TrackingCritiqueStream(['{"answered": ', 'false, "confidence": ', "0.3}"])
+
+        async def answer_gen() -> AsyncIterator[str]:
+            yield "1회차 답변입니다."
+
+        return answer_gen()
+
+    llm_gateway.stream.side_effect = stream_dispatch
+
+    embedding_provider = AsyncMock()
+    embedding_provider.embed.return_value = [[0.1, 0.2, 0.3]]
+    vector_store = AsyncMock()
+    vector_store.find_similar.return_value = [
+        SimilaritySearchResult(
+            text="근거 본문",
+            score=0.9,
+            metadata=VectorDocumentMetadata(
+                document_id="doc-1", file_name="guide.pdf", chunk_index=0
+            ),
+        )
+    ]
+    lexical_search = AsyncMock()
+    lexical_search.search_by_text.return_value = []
+    reranker = AsyncMock()
+
+    real_hybrid_search = HybridSearchUseCase(
+        embedding_provider=embedding_provider,
+        vector_store=vector_store,
+        lexical_search=lexical_search,
+        reranker=reranker,
+        rrf_fusion=RrfFusionService(),
+        hyde_service=HydeService(llm_gateway),
+        query_decomposer=QueryDecomposer(llm_gateway),
+        settings=Settings(reranker_enabled=False),
+    )
+    real_critique = CritiqueGeneratorService(llm_gateway=llm_gateway)
+    real_rewriter = ConversationalQueryRewriter(llm_gateway=llm_gateway)
+
+    use_case = AgenticAskUseCase(
+        hybrid_search=real_hybrid_search,
+        llm_gateway=llm_gateway,
+        get_active_prompt=mock_get_active_prompt,
+        critique_generator=real_critique,
+        query_refiner=mock_query_refiner,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        on_progress=lambda data: events.append(data),
+        query_rewriter=real_rewriter,
+    )
+
+    received_confidence: list[dict] = []
+    command = AgenticAskCommand(
+        question="복합 질문 비평 중 취소 테스트",
+        budget=IterationBudget.of(max_iterations=3, token_budget=1000, timeout_ms=5000),
+        confidence_threshold=0.8,
+        is_cancelled=lambda: cancelled,
+        on_confidence=lambda meta: received_confidence.append(meta),
+    )
+    results = [item async for item in use_case.execute(command)]
+
+    assert critique_closed is True
+    assert critique_pulled == ['{"answered": ']
+    assert received_confidence == []
+    assert not any(item.startswith("__CONFIDENCE:") for item in results)
+    mock_query_refiner.refine.assert_not_called()
+    critiquing_events = [e for e in events if e.get("phase") == "critiquing"]
+    # 비평 시작 시 1회만 발행되고 취소 후 완료 critiquing 이벤트는 발행되지 않음
+    assert len(critiquing_events) == 1
+    assert not any(e.get("phase") == "refining" for e in events)
 
 
 

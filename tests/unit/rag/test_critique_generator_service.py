@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import sys
 from collections.abc import AsyncIterator
@@ -540,3 +541,140 @@ def test_critique_parse_skips_unrelated_json_and_extracts_critique_json():
 
     assert critique.is_satisfied(0.7) is True
     assert critique.get_confidence() == 0.77
+
+
+class _TrackingCritiqueStream:
+    def __init__(self, tokens: list[str], *, on_first_token: object | None = None) -> None:
+        self._tokens = tokens
+        self._index = 0
+        self._on_first_token = on_first_token
+        self.pulled: list[str] = []
+        self.closed = False
+
+    def __aiter__(self) -> "_TrackingCritiqueStream":
+        return self
+
+    async def __anext__(self) -> str:
+        if self._index >= len(self._tokens):
+            raise StopAsyncIteration
+        token = self._tokens[self._index]
+        self._index += 1
+        self.pulled.append(token)
+        if self._index == 1 and callable(self._on_first_token):
+            self._on_first_token()
+        return token
+
+    async def aclose(self) -> None:
+        self.closed = True
+
+
+@pytest.mark.asyncio
+async def test_critique_cancels_before_llm_stream_without_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    gateway = _make_gateway(
+        ['{"answered": true, "missing": [], "nextQuery": "", "confidence": 0.9}']
+    )
+    service = CritiqueGeneratorService(llm_gateway=gateway)
+
+    with caplog.at_level(logging.WARNING):
+        critique = await service.generate(
+            "질문",
+            "답변",
+            _create_fake_chunks(),
+            is_cancelled=lambda: True,
+        )
+
+    gateway.stream.assert_not_called()
+    assert critique.is_satisfied(0.0) is False
+    assert critique.get_confidence() == 0.0
+    assert critique.get_missing() == []
+    assert critique.get_next_query() == ""
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_critique_cancels_mid_stream_closes_stream_without_parse_warning(
+    caplog: pytest.LogCaptureFixture,
+):
+    cancelled = False
+
+    def mark_cancelled() -> None:
+        nonlocal cancelled
+        cancelled = True
+
+    stream = _TrackingCritiqueStream(
+        ['{"answered": ', 'true, "confidence": ', "0.9}"],
+        on_first_token=mark_cancelled,
+    )
+    gateway = MagicMock(spec=LlmGatewayService)
+    gateway.stream.side_effect = lambda _cmd: stream
+    service = CritiqueGeneratorService(llm_gateway=gateway)
+
+    with caplog.at_level(logging.WARNING):
+        critique = await service.generate(
+            "질문",
+            "답변",
+            _create_fake_chunks(),
+            is_cancelled=lambda: cancelled,
+        )
+
+    assert stream.pulled == ['{"answered": ']
+    assert stream.closed is True
+    assert critique.is_satisfied(0.0) is False
+    assert critique.get_confidence() == 0.0
+    assert critique.get_missing() == []
+    assert critique.get_next_query() == ""
+    assert not [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.asyncio
+async def test_critique_propagates_cancelled_error_and_closes_stream():
+    call_count = 0
+
+    async def cancelling_cb() -> bool:
+        nonlocal call_count
+        call_count += 1
+        if call_count >= 2:
+            raise asyncio.CancelledError()
+        return False
+
+    stream = _TrackingCritiqueStream(['{"answered": ', "true}"])
+    gateway = MagicMock(spec=LlmGatewayService)
+    gateway.stream.side_effect = lambda _cmd: stream
+    service = CritiqueGeneratorService(llm_gateway=gateway)
+
+    with pytest.raises(asyncio.CancelledError):
+        await service.generate(
+            "질문",
+            "답변",
+            _create_fake_chunks(),
+            is_cancelled=cancelling_cb,
+        )
+
+    assert stream.closed is True
+
+
+@pytest.mark.asyncio
+async def test_critique_fail_open_when_is_cancelled_raises_exception(
+    caplog: pytest.LogCaptureFixture,
+):
+    async def broken_cb() -> bool:
+        raise RuntimeError("redis timeout")
+
+    gateway = _make_gateway(
+        ['{"answered": true, "missing": [], "nextQuery": "", "confidence": 0.91}']
+    )
+    service = CritiqueGeneratorService(llm_gateway=gateway)
+
+    with caplog.at_level(logging.WARNING):
+        critique = await service.generate(
+            "질문",
+            "답변",
+            _create_fake_chunks(),
+            is_cancelled=broken_cb,
+        )
+
+    assert critique.get_confidence() == 0.91
+    assert critique.is_satisfied(0.9) is True
+    assert any(r.levelno == logging.WARNING for r in caplog.records)

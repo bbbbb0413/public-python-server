@@ -1737,7 +1737,9 @@ async def test_ask_use_case_cancels_after_query_rewrite_before_hybrid_search(
 ) -> None:
     cancelled = False
 
-    async def fake_rewrite(_question: str, _history: list[dict[str, str]]) -> str:
+    async def fake_rewrite(
+        _question: str, _history: list[dict[str, str]], **_kwargs: object
+    ) -> str:
         nonlocal cancelled
         cancelled = True
         return "재작성된 질문"
@@ -3044,3 +3046,330 @@ async def test_ask_use_case_propagates_metadata_callback_exceptions(
                 AskCommand(question="예외 전파", on_sources=failing_on_sources)
             )
         ]
+
+
+@pytest.mark.asyncio
+async def test_ask_use_case_propagates_is_cancelled_to_rewrite_search_and_critique(
+    mock_llm_gateway: MagicMock,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    mock_query_rewriter.is_follow_up.return_value = True
+    mock_query_rewriter.rewrite.return_value = "환불 규정 상세 조건"
+    mock_critique = AsyncMock(spec=CritiqueGeneratorService)
+    mock_critique.generate.return_value = Critique.of(
+        answered=True, missing=[], next_query="", confidence=0.9
+    )
+
+    use_case = AskUseCase(
+        llm_gateway=mock_llm_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=mock_critique,
+    )
+
+    def check_cb() -> bool:
+        return False
+
+    history = [{"role": "user", "content": "환불 규정 알려줘"}]
+    _ = [
+        item
+        async for item in use_case.execute(
+            AskCommand(
+                question="그건 얼마야?",
+                conversation_history=history,
+                is_cancelled=check_cb,
+            )
+        )
+    ]
+
+    mock_query_rewriter.rewrite.assert_awaited_once_with(
+        "그건 얼마야?", history, is_cancelled=check_cb
+    )
+    search_cmd = mock_hybrid_search.execute.await_args.args[0]
+    assert search_cmd.is_cancelled is check_cb
+    mock_critique.generate.assert_awaited_once_with(
+        "환불 규정 상세 조건",
+        "테스트 답변입니다.",
+        chunks,
+        "default",
+        is_cancelled=check_cb,
+    )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scenario", ["normal", "llm_cache_hit", "semantic_cache_hit"])
+@pytest.mark.parametrize("use_callback", [True, False])
+async def test_ask_use_case_cancels_mid_critique_stream_suppresses_confidence_and_closes_stream(
+    scenario: str,
+    use_callback: bool,
+    mock_hybrid_search: AsyncMock,
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+    mock_session_repo: AsyncMock,
+    mock_query_rewriter: AsyncMock,
+) -> None:
+    chunks = [_make_chunk(document_id="doc-1", chunk_index=0, text="문서 본문")]
+    mock_hybrid_search.execute.return_value = HybridSearchResult(
+        chunks=chunks, query_embedding=[0.1, 0.2]
+    )
+    if scenario == "llm_cache_hit":
+        mock_llm_cache.get.return_value = "캐시된 답변"
+    elif scenario == "semantic_cache_hit":
+        mock_semantic_cache.find_similar.return_value = SemanticCacheHit(
+            answer="시맨틱 캐시 답변", score=0.95
+        )
+
+    cancelled = False
+    critique_stream_closed = False
+    critique_pulled: list[str] = []
+
+    class TrackingCritiqueStream:
+        def __init__(self, tokens: list[str]) -> None:
+            self._tokens = tokens
+            self._idx = 0
+
+        def __aiter__(self) -> "TrackingCritiqueStream":
+            return self
+
+        async def __anext__(self) -> str:
+            nonlocal cancelled
+            if self._idx >= len(self._tokens):
+                raise StopAsyncIteration
+            tok = self._tokens[self._idx]
+            self._idx += 1
+            critique_pulled.append(tok)
+            if self._idx == 1:
+                cancelled = True
+            return tok
+
+        async def aclose(self) -> None:
+            nonlocal critique_stream_closed
+            critique_stream_closed = True
+
+    answer_gateway = MagicMock(spec=LlmGatewayService)
+
+    async def answer_stream(_cmd) -> AsyncIterator[str]:
+        yield "정상 답변입니다."
+
+    answer_gateway.stream.side_effect = answer_stream
+
+    critique_gateway = MagicMock(spec=LlmGatewayService)
+    critique_gateway.stream.side_effect = lambda _cmd: TrackingCritiqueStream(
+        ['{"answered": ', 'true, "confidence": ', "0.95}"]
+    )
+    real_critique_service = CritiqueGeneratorService(llm_gateway=critique_gateway)
+
+    cfg = Settings(
+        llm_cache_ttl_seconds=3600,
+        semantic_cache_enabled=(scenario == "semantic_cache_hit"),
+        semantic_cache_threshold=0.85,
+        semantic_cache_ttl_seconds=3600,
+    )
+    use_case = AskUseCase(
+        llm_gateway=answer_gateway,
+        hybrid_search=mock_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=cfg,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=mock_session_repo,
+        query_rewriter=mock_query_rewriter,
+        critique_generator=real_critique_service,
+    )
+
+    received_confidence: list[dict] = []
+    cmd = AskCommand(
+        question="비평 도중 취소 테스트",
+        is_cancelled=lambda: cancelled,
+        on_confidence=(lambda meta: received_confidence.append(meta)) if use_callback else None,
+    )
+    items = [item async for item in use_case.execute(cmd)]
+
+    assert critique_stream_closed is True
+    assert critique_pulled == ['{"answered": ']
+    assert received_confidence == []
+    assert not any(item.startswith("__CONFIDENCE:") for item in items)
+
+
+@pytest.mark.asyncio
+async def test_ask_consumer_e2e_cancels_mid_critique_emits_done_is_cancelled_without_confidence(
+    mock_get_active_prompt: AsyncMock,
+    mock_llm_cache: AsyncMock,
+    mock_semantic_cache: AsyncMock,
+    settings: Settings,
+    rag_validator: RagContentValidator,
+    secret_pii_scanner: SecretPiiScanner,
+) -> None:
+    from redis.asyncio import Redis
+
+    from ai_service.rag.application.agentic_ask_use_case import AgenticAskUseCase
+    from ai_service.rag.application.get_session_use_case import GetSessionUseCase
+    from ai_service.rag.application.get_sessions_use_case import GetSessionsUseCase
+    from ai_service.rag.application.hyde_service import HydeService
+    from ai_service.rag.application.query_complexity_router import QueryComplexityRouter
+    from ai_service.rag.application.query_decomposer_service import QueryDecomposer
+    from ai_service.rag.application.rrf_fusion_service import RrfFusionService
+    from ai_service.rag.infrastructure.messaging.ask_requested_consumer import (
+        AskRequestedConsumer,
+        AskRequestedMessage,
+    )
+    from ai_service.rag.rag_composition import RagComposition
+    from ai_service.rag.schemas import GuardrailVerdict, IterationBudget
+
+    cancel_in_redis = False
+    critique_closed = False
+    critique_pulled: list[str] = []
+
+    redis_mock = MagicMock(spec=Redis)
+    redis_mock.xadd = AsyncMock()
+    redis_mock.get = AsyncMock(side_effect=lambda _key: b"1" if cancel_in_redis else None)
+
+    class CritiqueTrackingStream:
+        def __init__(self, tokens: list[str]) -> None:
+            self._tokens = tokens
+            self._idx = 0
+
+        def __aiter__(self) -> "CritiqueTrackingStream":
+            return self
+
+        async def __anext__(self) -> str:
+            nonlocal cancel_in_redis
+            if self._idx >= len(self._tokens):
+                raise StopAsyncIteration
+            tok = self._tokens[self._idx]
+            self._idx += 1
+            critique_pulled.append(tok)
+            if self._idx == 1:
+                cancel_in_redis = True
+            return tok
+
+        async def aclose(self) -> None:
+            nonlocal critique_closed
+            critique_closed = True
+
+    llm_gateway = MagicMock(spec=LlmGatewayService)
+
+    def stream_dispatch(cmd):
+        if cmd.feature == "rag-critique":
+            return CritiqueTrackingStream(['{"answered": ', 'true, "confidence": ', "0.9}"])
+
+        async def answer_gen() -> AsyncIterator[str]:
+            yield "최종 답변 토큰입니다."
+
+        return answer_gen()
+
+    llm_gateway.stream.side_effect = stream_dispatch
+
+    embedding_provider = AsyncMock()
+    embedding_provider.embed.return_value = [[0.1, 0.2, 0.3]]
+    vector_store = AsyncMock()
+    vector_store.find_similar.return_value = [
+        _make_chunk(document_id="doc-1", chunk_index=0, text="근거 문서 본문")
+    ]
+    lexical_search = AsyncMock()
+    lexical_search.search_by_text.return_value = []
+    reranker = AsyncMock()
+
+    real_hybrid_search = HybridSearchUseCase(
+        embedding_provider=embedding_provider,
+        vector_store=vector_store,
+        lexical_search=lexical_search,
+        reranker=reranker,
+        rrf_fusion=RrfFusionService(),
+        hyde_service=HydeService(llm_gateway),
+        query_decomposer=QueryDecomposer(llm_gateway),
+        settings=Settings(reranker_enabled=False),
+    )
+    real_rewriter = ConversationalQueryRewriter(llm_gateway)
+    real_critique = CritiqueGeneratorService(llm_gateway)
+
+    session = ConversationSession.create("user-1", "비평 중 취소 종단 테스트")
+    session_repo = MagicMock(spec=ConversationSessionRepository)
+    session_repo.find_by_id = AsyncMock(return_value=session)
+    session_repo.persist = AsyncMock(return_value=session)
+    session_repo.update = AsyncMock(return_value=session)
+
+    ask_use_case = AskUseCase(
+        llm_gateway=llm_gateway,
+        hybrid_search=real_hybrid_search,
+        get_active_prompt=mock_get_active_prompt,
+        llm_cache=mock_llm_cache,
+        semantic_cache=mock_semantic_cache,
+        settings=settings,
+        rag_validator=rag_validator,
+        secret_pii_scanner=secret_pii_scanner,
+        session_repo=session_repo,
+        query_rewriter=real_rewriter,
+        critique_generator=real_critique,
+    )
+
+    router_mock = MagicMock(spec=QueryComplexityRouter)
+    router_mock.route.return_value = "simple"
+    validator_mock = MagicMock(spec=RagContentValidator)
+    validator_mock.inspect_input.return_value = GuardrailVerdict.allow()
+
+    composition = RagComposition(
+        ask_use_case=ask_use_case,
+        agentic_ask_use_case=MagicMock(spec=AgenticAskUseCase),
+        query_complexity_router=router_mock,
+        rag_validator=validator_mock,
+        secret_pii_scanner=secret_pii_scanner,
+        get_session_use_case=MagicMock(spec=GetSessionUseCase),
+        get_sessions_use_case=MagicMock(spec=GetSessionsUseCase),
+        delete_session_use_case=MagicMock(),
+        session_repo=session_repo,
+        budget=IterationBudget.of(3, 1000, 5000),
+        confidence_threshold=0.8,
+        hyde_max_query_words=5,
+        guardrail_enabled=False,
+    )
+    consumer = AskRequestedConsumer("localhost:9092", redis_mock, composition)
+
+    await consumer._process(
+        AskRequestedMessage(
+            job_id="job-cancel-critique-e2e",
+            user_id="user-1",
+            question="비평 중 취소 종단 테스트",
+            session_id=session.get_session_id(),
+        )
+    )
+
+    assert critique_closed is True
+    assert critique_pulled == ['{"answered": ']
+    done_calls = [
+        call
+        for call in redis_mock.xadd.await_args_list
+        if call.args[1].get("type") == "done"
+    ]
+    assert len(done_calls) == 1
+    done_data = json.loads(done_calls[0].args[1]["data"])
+    assert done_data == {"isCancelled": True}
+
+    session_repo.update.assert_awaited_once()
+    updated_session = session_repo.update.await_args.args[0]
+    assert updated_session.turns[-1].is_cancelled is True
+    assert updated_session.turns[-1].confidence is None

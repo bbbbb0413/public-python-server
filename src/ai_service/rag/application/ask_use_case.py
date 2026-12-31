@@ -13,6 +13,7 @@ from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 from ai_service.prompt.schemas import PromptTemplate
 from ai_service.prompt.service import PromptService
 from ai_service.rag.application.ask_command import AskCommand
+from ai_service.rag.application.cancellation import is_cancelled_requested
 from ai_service.rag.application.command.agentic_ask_command import (
     CancelCheckCallback,
     ContextsCallback,
@@ -101,9 +102,16 @@ class AskUseCase:
         if conversation_history and self._query_rewriter.is_follow_up(
             command.question, conversation_history
         ):
-            search_question = await self._query_rewriter.rewrite(
-                command.question, conversation_history
-            )
+            if command.is_cancelled is not None:
+                search_question = await self._query_rewriter.rewrite(
+                    command.question,
+                    conversation_history,
+                    is_cancelled=command.is_cancelled,
+                )
+            else:
+                search_question = await self._query_rewriter.rewrite(
+                    command.question, conversation_history
+                )
             if await self._check_cancelled(command.is_cancelled):
                 return
 
@@ -114,7 +122,12 @@ class AskUseCase:
                 yield f"__REWRITTEN_QUERY:{search_question}"
 
         hybrid_result = await self._hybrid_search.execute(
-            HybridSearchCommand(search_question, command.top_k, command.use_hyde)
+            HybridSearchCommand(
+                search_question,
+                command.top_k,
+                command.use_hyde,
+                is_cancelled=command.is_cancelled,
+            )
         )
         if await self._check_cancelled(command.is_cancelled):
             return
@@ -163,23 +176,20 @@ class AskUseCase:
             if chunks:
                 if await self._check_cancelled(command.is_cancelled):
                     return
+                meta = await self._compute_critique_meta(
+                    search_question,
+                    cached,
+                    chunks,
+                    tenant,
+                    on_progress=command.on_progress,
+                    is_cancelled=command.is_cancelled,
+                )
+                if await self._check_cancelled(command.is_cancelled):
+                    return
                 if command.on_confidence is not None:
-                    meta = await self._compute_critique_meta(
-                        search_question,
-                        cached,
-                        chunks,
-                        tenant,
-                        on_progress=command.on_progress,
-                    )
                     await self._invoke_callback(command.on_confidence, meta)
                 else:
-                    yield await self._critique_meta(
-                        search_question,
-                        cached,
-                        chunks,
-                        tenant,
-                        on_progress=command.on_progress,
-                    )
+                    yield f"__CONFIDENCE:{json.dumps(meta)}"
             return
 
         can_use_semantic_cache = self._semantic_cache_enabled and not conversation_history
@@ -197,23 +207,20 @@ class AskUseCase:
                 if chunks:
                     if await self._check_cancelled(command.is_cancelled):
                         return
+                    meta = await self._compute_critique_meta(
+                        search_question,
+                        semantic_hit.answer,
+                        chunks,
+                        tenant,
+                        on_progress=command.on_progress,
+                        is_cancelled=command.is_cancelled,
+                    )
+                    if await self._check_cancelled(command.is_cancelled):
+                        return
                     if command.on_confidence is not None:
-                        meta = await self._compute_critique_meta(
-                            search_question,
-                            semantic_hit.answer,
-                            chunks,
-                            tenant,
-                            on_progress=command.on_progress,
-                        )
                         await self._invoke_callback(command.on_confidence, meta)
                     else:
-                        yield await self._critique_meta(
-                            search_question,
-                            semantic_hit.answer,
-                            chunks,
-                            tenant,
-                            on_progress=command.on_progress,
-                        )
+                        yield f"__CONFIDENCE:{json.dumps(meta)}"
                 return
 
         messages = await self._build_rag_messages(
@@ -278,23 +285,20 @@ class AskUseCase:
         if chunks:
             if await self._check_cancelled(command.is_cancelled):
                 return
+            meta = await self._compute_critique_meta(
+                search_question,
+                answer,
+                chunks,
+                tenant,
+                on_progress=command.on_progress,
+                is_cancelled=command.is_cancelled,
+            )
+            if await self._check_cancelled(command.is_cancelled):
+                return
             if command.on_confidence is not None:
-                meta = await self._compute_critique_meta(
-                    search_question,
-                    answer,
-                    chunks,
-                    tenant,
-                    on_progress=command.on_progress,
-                )
                 await self._invoke_callback(command.on_confidence, meta)
             else:
-                yield await self._critique_meta(
-                    search_question,
-                    answer,
-                    chunks,
-                    tenant,
-                    on_progress=command.on_progress,
-                )
+                yield f"__CONFIDENCE:{json.dumps(meta)}"
 
     async def _get_llm_cache(self, cache_key: str) -> str | None:
         try:
@@ -359,13 +363,21 @@ class AskUseCase:
         chunks: list[SimilaritySearchResult],
         tenant: str,
         on_progress: ProgressCallback | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> dict[str, Any]:
         confidence = 0.0
         critique_missing: list[str] = []
         if self._critique_generator is not None:
             await self._emit_progress(on_progress, {"iteration": 0, "phase": "critiquing"})
             try:
-                critique = await self._critique_generator.generate(question, answer, chunks, tenant)
+                if is_cancelled is not None:
+                    critique = await self._critique_generator.generate(
+                        question, answer, chunks, tenant, is_cancelled=is_cancelled
+                    )
+                else:
+                    critique = await self._critique_generator.generate(
+                        question, answer, chunks, tenant
+                    )
                 confidence = critique.get_confidence()
                 critique_missing = critique.get_missing()
             except Exception:
@@ -385,6 +397,7 @@ class AskUseCase:
         chunks: list[SimilaritySearchResult],
         tenant: str,
         on_progress: ProgressCallback | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> str:
         meta = await self._compute_critique_meta(
             question,
@@ -392,21 +405,13 @@ class AskUseCase:
             chunks,
             tenant,
             on_progress=on_progress,
+            is_cancelled=is_cancelled,
         )
         return f"__CONFIDENCE:{json.dumps(meta)}"
 
     @staticmethod
     async def _check_cancelled(callback: CancelCheckCallback | None) -> bool:
-        if callback is None:
-            return False
-        try:
-            res = callback()
-            if inspect.isawaitable(res):
-                return bool(await res)
-            return bool(res)
-        except Exception:
-            logger.warning("AskUseCase 취소 여부 확인 실패 (정상 진행)", exc_info=True)
-            return False
+        return await is_cancelled_requested(callback, context="AskUseCase")
 
     @staticmethod
     async def _emit_progress(

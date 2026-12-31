@@ -8,6 +8,11 @@ from ai_service.core.config import Settings
 from ai_service.knowledge.schemas import SimilaritySearchResult
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
+from ai_service.rag.application.cancellation import (
+    collect_stream_with_cancel,
+    is_cancelled_requested,
+)
+from ai_service.rag.application.command.agentic_ask_command import CancelCheckCallback
 from ai_service.rag.schemas import Critique
 
 logger = logging.getLogger(__name__)
@@ -61,11 +66,14 @@ class CritiqueGeneratorService:
         answer: str,
         chunks: list[SimilaritySearchResult],
         tenant: str | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> Critique:
         if not chunks or not answer or not answer.strip():
             return self._fallback_critique()
 
-        return await self._generate_with_stream(question, answer, chunks, tenant)
+        return await self._generate_with_stream(
+            question, answer, chunks, tenant, is_cancelled=is_cancelled
+        )
 
     async def _generate_with_stream(
         self,
@@ -73,7 +81,11 @@ class CritiqueGeneratorService:
         answer: str,
         chunks: list[SimilaritySearchResult],
         tenant: str | None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> Critique:
+        if await is_cancelled_requested(is_cancelled, context="CritiqueGeneratorService"):
+            return self._fallback_critique()
+
         context_summary = self._build_context_summary(chunks)
 
         system_prompt = "\n".join(
@@ -105,14 +117,17 @@ class CritiqueGeneratorService:
             LlmMessage(role="user", content=user_prompt),
         ]
 
-        collected = [
-            token
-            async for token in self._llm_gateway.stream(
+        raw, cancelled = await collect_stream_with_cancel(
+            self._llm_gateway.stream(
                 GatewayCallCommand(messages, CRITIQUE_PROMPT_NAME, tenant or DEFAULT_TENANT)
-            )
-        ]
+            ),
+            is_cancelled=is_cancelled,
+            context="CritiqueGeneratorService",
+        )
+        if cancelled:
+            return self._fallback_critique()
 
-        return self._parse_critique("".join(collected))
+        return self._parse_critique(raw)
 
     @staticmethod
     def _build_context_summary(chunks: list[SimilaritySearchResult]) -> str:
