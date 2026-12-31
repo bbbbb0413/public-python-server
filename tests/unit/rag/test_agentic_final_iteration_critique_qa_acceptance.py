@@ -626,7 +626,7 @@ async def test_spec129_ac5_exact_timeout_boundary_after_critique_preserves_resul
 
     mock_llm_gateway.stream.side_effect = fake_stream
 
-    async def boundary_critique(_q, _raw, _chunks, _tenant) -> Critique:
+    async def boundary_critique(_q, _raw, _chunks, _tenant, **_kwargs) -> Critique:
         nonlocal current_time
         current_time += 5.0  # 정확히 elapsed_ms == 5000.0 == timeout_ms
         return Critique.of(

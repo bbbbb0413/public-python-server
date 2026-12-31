@@ -4,6 +4,11 @@ from typing import Any
 
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
+from ai_service.rag.application.cancellation import (
+    collect_stream_with_cancel,
+    is_cancelled_requested,
+)
+from ai_service.rag.application.command.agentic_ask_command import CancelCheckCallback
 
 logger = logging.getLogger(__name__)
 
@@ -33,17 +38,25 @@ class HydeService:
         return MIN_QUERY_WORDS <= word_count <= MAX_QUERY_WORDS
 
     async def generate_hypothetical_document(
-        self, question: str, tenant: str | None = None
+        self,
+        question: str,
+        tenant: str | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> str | None:
         if not self.should_apply(question):
             return None
         try:
-            hypothetical = await self.generate_hypothetical(question, tenant=tenant)
+            hypothetical, cancelled = await self._generate_hypothetical_with_cancel(
+                question, tenant=tenant, is_cancelled=is_cancelled
+            )
         except Exception:
             logger.warning(
                 "HyDE 가설 문서 생성에 실패하여 기본 검색으로 폴백합니다.",
                 exc_info=True,
             )
+            return None
+
+        if cancelled:
             return None
 
         if not hypothetical:
@@ -52,7 +65,26 @@ class HydeService:
 
         return hypothetical
 
-    async def generate_hypothetical(self, question: str, tenant: str | None = None) -> str:
+    async def generate_hypothetical(
+        self,
+        question: str,
+        tenant: str | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
+    ) -> str:
+        hypothetical, _cancelled = await self._generate_hypothetical_with_cancel(
+            question, tenant=tenant, is_cancelled=is_cancelled
+        )
+        return hypothetical
+
+    async def _generate_hypothetical_with_cancel(
+        self,
+        question: str,
+        tenant: str | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
+    ) -> tuple[str, bool]:
+        if await is_cancelled_requested(is_cancelled, context="HydeService"):
+            return "", True
+
         messages = [
             LlmMessage(
                 role="system",
@@ -69,8 +101,14 @@ class HydeService:
             feature=HYDE_FEATURE,
             tenant=tenant or DEFAULT_TENANT,
         )
-        tokens = [token async for token in self._llm_gateway.stream(command)]
-        return "".join(tokens).strip()
+        raw, cancelled = await collect_stream_with_cancel(
+            self._llm_gateway.stream(command),
+            is_cancelled=is_cancelled,
+            context="HydeService",
+        )
+        if cancelled:
+            return "", True
+        return raw.strip(), False
 
 
 __all__ = [

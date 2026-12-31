@@ -3,6 +3,11 @@ from typing import Any
 
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
+from ai_service.rag.application.cancellation import (
+    collect_stream_with_cancel,
+    is_cancelled_requested,
+)
+from ai_service.rag.application.command.agentic_ask_command import CancelCheckCallback
 
 logger = logging.getLogger(__name__)
 
@@ -55,8 +60,11 @@ class ConversationalQueryRewriter:
         question: str,
         history: list[dict[str, str]],
         tenant: str | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> str:
         if not question.strip() or not history:
+            return question
+        if await is_cancelled_requested(is_cancelled, context="ConversationalQueryRewriter"):
             return question
 
         history_text = "\n".join(
@@ -83,7 +91,11 @@ class ConversationalQueryRewriter:
         )
 
         try:
-            tokens = [token async for token in self._llm_gateway.stream(command)]
+            raw_text, cancelled = await collect_stream_with_cancel(
+                self._llm_gateway.stream(command),
+                is_cancelled=is_cancelled,
+                context="ConversationalQueryRewriter",
+            )
         except Exception:
             logger.warning(
                 "대화 맥락 질문 재작성에 실패하여 원문 질문으로 폴백합니다.",
@@ -91,7 +103,10 @@ class ConversationalQueryRewriter:
             )
             return question
 
-        rewritten = "".join(tokens).strip()
+        if cancelled:
+            return question
+
+        rewritten = raw_text.strip()
         if not rewritten:
             logger.warning(
                 "대화 맥락 질문 재작성 응답이 비어 있어 원문 질문으로 폴백합니다."

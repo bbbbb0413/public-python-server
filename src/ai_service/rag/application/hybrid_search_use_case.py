@@ -5,6 +5,7 @@ from typing import Any
 
 from ai_service.core.config import Settings
 from ai_service.knowledge.schemas import SimilaritySearchResult
+from ai_service.rag.application.cancellation import is_cancelled_requested
 from ai_service.rag.application.command.hybrid_search_command import HybridSearchCommand
 from ai_service.rag.application.hyde_service import HydeService
 from ai_service.rag.application.query_decomposer_service import QueryDecomposer
@@ -57,6 +58,9 @@ class HybridSearchUseCase:
         self._reranker_enabled = settings.reranker_enabled
 
     async def execute(self, command: HybridSearchCommand) -> HybridSearchResult:
+        if await is_cancelled_requested(command.is_cancelled, context="HybridSearchUseCase"):
+            return HybridSearchResult(query_embedding=[], chunks=[])
+
         # Step 1: 메인 쿼리 임베딩 + (요청 시) HyDE 가설 문서 생성 + (복합 질문일 때만)
         # 쿼리 분해를 동시에 시작한다. HyDE·쿼리 분해는 각각 LLM 호출 1회를 태우므로
         # 불필요할 때 건너뛰는 것만으로 지연시간을 크게 줄일 수 있다 — command.use_hyde가
@@ -67,16 +71,29 @@ class HybridSearchUseCase:
         embedding_task: asyncio.Task[list[list[float]]] = asyncio.ensure_future(
             self._embedding_provider.embed([command.query])
         )
-        hyde_task: asyncio.Task[str | None] = asyncio.ensure_future(
-            self._hyde_service.generate_hypothetical_document(command.query)
-            if command.use_hyde
-            else _noop_hyde()
-        )
-        decompose_task: asyncio.Task[list[str]] = asyncio.ensure_future(
-            self._query_decomposer.decompose(command.query)
-            if should_decompose
-            else _noop_decompose()
-        )
+        if command.use_hyde:
+            hyde_coro = (
+                self._hyde_service.generate_hypothetical_document(
+                    command.query, is_cancelled=command.is_cancelled
+                )
+                if command.is_cancelled is not None
+                else self._hyde_service.generate_hypothetical_document(command.query)
+            )
+        else:
+            hyde_coro = _noop_hyde()
+        hyde_task: asyncio.Task[str | None] = asyncio.ensure_future(hyde_coro)
+
+        if should_decompose:
+            decompose_coro = (
+                self._query_decomposer.decompose(
+                    command.query, is_cancelled=command.is_cancelled
+                )
+                if command.is_cancelled is not None
+                else self._query_decomposer.decompose(command.query)
+            )
+        else:
+            decompose_coro = _noop_decompose()
+        decompose_task: asyncio.Task[list[str]] = asyncio.ensure_future(decompose_coro)
 
         embedding_result, hyde_result, decompose_result = await asyncio.gather(
             embedding_task,
@@ -117,6 +134,9 @@ class HybridSearchUseCase:
         else:
             sub_queries = decompose_result
 
+        if await is_cancelled_requested(command.is_cancelled, context="HybridSearchUseCase"):
+            return HybridSearchResult(query_embedding=query_embedding, chunks=[])
+
         hyde_embedding: list[float] | None = None
         trimmed_hypothetical = hypothetical_doc.strip() if hypothetical_doc is not None else ""
         if trimmed_hypothetical:
@@ -128,6 +148,8 @@ class HybridSearchUseCase:
                     "HyDE 가설 문서 임베딩 생성에 실패하여 HyDE 벡터 검색을 생략합니다.",
                     exc_info=True,
                 )
+            if await is_cancelled_requested(command.is_cancelled, context="HybridSearchUseCase"):
+                return HybridSearchResult(query_embedding=query_embedding, chunks=[])
 
         # Step 2: 멀티 쿼리 병렬 검색 (Vector + Lexical)
         search_tasks: list[tuple[str, Any]] = [
@@ -189,6 +211,9 @@ class HybridSearchUseCase:
 
         if succeeded_count == 0 and first_error is not None:
             raise first_error
+
+        if await is_cancelled_requested(command.is_cancelled, context="HybridSearchUseCase"):
+            return HybridSearchResult(query_embedding=query_embedding, chunks=[])
 
         # Step 3: RRF(Reciprocal Rank Fusion) 융합
         fused = self._rrf_fusion.fuse(search_lists, self._rrf_k)

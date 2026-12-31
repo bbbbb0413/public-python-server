@@ -4,6 +4,11 @@ from typing import Any
 
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
+from ai_service.rag.application.cancellation import (
+    collect_stream_with_cancel,
+    is_cancelled_requested,
+)
+from ai_service.rag.application.command.agentic_ask_command import CancelCheckCallback
 
 logger = logging.getLogger(__name__)
 
@@ -35,8 +40,15 @@ class QueryDecomposer:
         multiple_questions = question.count("?") > 1
         return has_compound or multiple_questions
 
-    async def decompose(self, question: str, tenant: str | None = None) -> list[str]:
+    async def decompose(
+        self,
+        question: str,
+        tenant: str | None = None,
+        is_cancelled: CancelCheckCallback | None = None,
+    ) -> list[str]:
         if not question.strip():
+            return []
+        if await is_cancelled_requested(is_cancelled, context="QueryDecomposer"):
             return []
 
         messages = [
@@ -58,7 +70,11 @@ class QueryDecomposer:
         )
 
         try:
-            tokens = [token async for token in self._llm_gateway.stream(command)]
+            raw_text, cancelled = await collect_stream_with_cancel(
+                self._llm_gateway.stream(command),
+                is_cancelled=is_cancelled,
+                context="QueryDecomposer",
+            )
         except Exception:
             logger.warning(
                 "복합 질문 분해에 실패하여 단일 원문 검색으로 폴백합니다.",
@@ -66,7 +82,10 @@ class QueryDecomposer:
             )
             return []
 
-        raw = "".join(tokens).strip()
+        if cancelled:
+            return []
+
+        raw = raw_text.strip()
         sub_queries = [_LEADING_DASH_PATTERN.sub("", line).strip() for line in raw.split("\n")]
         sub_queries = [line for line in sub_queries if line][:MAX_SUB_QUERIES]
 

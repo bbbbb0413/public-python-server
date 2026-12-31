@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from redis.asyncio import Redis
@@ -360,6 +360,7 @@ async def test_consumer_simple_follow_up_with_real_ask_use_case_emits_progress_s
         "산업안전보건법의 적용 대상은 모든 사업 또는 사업장입니다.",
         [chunk],
         "default",
+        is_cancelled=ANY,
     )
 
     done_data = json.loads(all_events[done_idx]["data"])

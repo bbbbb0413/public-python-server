@@ -731,3 +731,274 @@ class TestHybridSearchUseCase:
 
         with pytest.raises(asyncio.CancelledError):
             await use_case.execute(HybridSearchCommand(question="질문입니다"))
+
+    async def test_진입_전_취소_시_외부_호출_0회로_빈_결과를_즉시_반환한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        mock_query_decomposer.should_decompose.return_value = True
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        result = await use_case.execute(
+            HybridSearchCommand(
+                question="A 그리고 B는 어떻게 되나요?",
+                use_hyde=True,
+                is_cancelled=lambda: True,
+            )
+        )
+
+        assert result.query_embedding == []
+        assert result.chunks == []
+        mock_embedding_provider.embed.assert_not_called()
+        mock_hyde_service.generate_hypothetical_document.assert_not_called()
+        mock_query_decomposer.decompose.assert_not_called()
+        mock_vector_store.find_similar.assert_not_called()
+        mock_lexical_search.search_by_text.assert_not_called()
+        mock_reranker.rerank.assert_not_called()
+
+    async def test_Step1_호출_시_is_cancelled가_있을_때만_HyDE와_분해기에_전파한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        mock_query_decomposer.should_decompose.return_value = True
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        def check_cb() -> bool:
+            return False
+
+        await use_case.execute(
+            HybridSearchCommand(question="A 그리고 B", use_hyde=True, is_cancelled=check_cb)
+        )
+        mock_hyde_service.generate_hypothetical_document.assert_awaited_once_with(
+            "A 그리고 B", is_cancelled=check_cb
+        )
+        mock_query_decomposer.decompose.assert_awaited_once_with(
+            "A 그리고 B", is_cancelled=check_cb
+        )
+
+        mock_hyde_service.generate_hypothetical_document.reset_mock()
+        mock_query_decomposer.decompose.reset_mock()
+
+        await use_case.execute(
+            HybridSearchCommand(question="A 그리고 B", use_hyde=True, is_cancelled=None)
+        )
+        mock_hyde_service.generate_hypothetical_document.assert_awaited_once_with("A 그리고 B")
+        mock_query_decomposer.decompose.assert_awaited_once_with("A 그리고 B")
+
+    async def test_Step1_완료_직후_취소_시_HyDE_임베딩_Qdrant_리랭커를_건너뛴다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        cancelled = False
+
+        async def hyde_then_cancel(_query: str, **_kwargs: object) -> str:
+            nonlocal cancelled
+            cancelled = True
+            return "생성된 가설 문서"
+
+        mock_hyde_service.generate_hypothetical_document.side_effect = hyde_then_cancel
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        result = await use_case.execute(
+            HybridSearchCommand(
+                question="연차 휴가 사용 규정",
+                use_hyde=True,
+                is_cancelled=lambda: cancelled,
+            )
+        )
+
+        assert result.query_embedding == [0.1, 0.2, 0.3]
+        assert result.chunks == []
+        assert mock_embedding_provider.embed.await_count == 1
+        mock_vector_store.find_similar.assert_not_called()
+        mock_lexical_search.search_by_text.assert_not_called()
+        mock_reranker.rerank.assert_not_called()
+
+    async def test_Step1_5_HyDE_임베딩_완료_직후_취소_시_Qdrant와_리랭커를_건너뛴다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        cancelled = False
+        embed_calls = 0
+
+        async def embed_side_effect(_texts: list[str]) -> list[list[float]]:
+            nonlocal cancelled, embed_calls
+            embed_calls += 1
+            if embed_calls == 2:
+                cancelled = True
+                return [[0.4, 0.5, 0.6]]
+            return [[0.1, 0.2, 0.3]]
+
+        mock_embedding_provider.embed.side_effect = embed_side_effect
+        mock_hyde_service.generate_hypothetical_document.return_value = "유효한 가설 문서"
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        result = await use_case.execute(
+            HybridSearchCommand(
+                question="연차 휴가 사용 규정",
+                use_hyde=True,
+                is_cancelled=lambda: cancelled,
+            )
+        )
+
+        assert result.query_embedding == [0.1, 0.2, 0.3]
+        assert result.chunks == []
+        assert mock_embedding_provider.embed.await_count == 2
+        mock_vector_store.find_similar.assert_not_called()
+        mock_lexical_search.search_by_text.assert_not_called()
+        mock_reranker.rerank.assert_not_called()
+
+    async def test_Step2_Qdrant_완료_직후_취소_시_리랭커를_호출하지_않고_빈_청크를_반환한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        cancelled = False
+
+        async def vector_then_cancel(*_args: object) -> list[SimilaritySearchResult]:
+            nonlocal cancelled
+            cancelled = True
+            return [_make_result("doc-1", 0, 0.9)]
+
+        mock_vector_store.find_similar.side_effect = vector_then_cancel
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        result = await use_case.execute(
+            HybridSearchCommand(
+                question="질문입니다",
+                use_hyde=False,
+                is_cancelled=lambda: cancelled,
+            )
+        )
+
+        assert result.query_embedding == [0.1, 0.2, 0.3]
+        assert result.chunks == []
+        mock_vector_store.find_similar.assert_awaited_once()
+        mock_lexical_search.search_by_text.assert_awaited_once()
+        mock_reranker.rerank.assert_not_called()
+
+    async def test_is_cancelled_콜백_예외는_Fail_Open으로_경고_후_전체_검색을_정상_완료한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+        caplog: pytest.LogCaptureFixture,
+    ) -> None:
+        async def broken_cb() -> bool:
+            raise RuntimeError("redis timeout")
+
+        mock_reranker.rerank.return_value = [_make_result("doc-1", 0, 0.95)]
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+            reranker_enabled=True,
+        )
+
+        with caplog.at_level(logging.WARNING):
+            result = await use_case.execute(
+                HybridSearchCommand(
+                    question="질문입니다",
+                    use_hyde=False,
+                    is_cancelled=broken_cb,
+                )
+            )
+
+        assert [c.metadata.document_id for c in result.chunks] == ["doc-1"]
+        mock_reranker.rerank.assert_awaited_once()
+        assert any(r.levelno == logging.WARNING for r in caplog.records)
+
+    async def test_is_cancelled_비동기_콜백의_CancelledError는_전파한다(
+        self,
+        mock_vector_store: AsyncMock,
+        mock_lexical_search: AsyncMock,
+        mock_embedding_provider: AsyncMock,
+        mock_reranker: AsyncMock,
+        mock_hyde_service: AsyncMock,
+        mock_query_decomposer: AsyncMock,
+    ) -> None:
+        async def cancelling_cb() -> bool:
+            raise asyncio.CancelledError()
+
+        use_case = _make_use_case(
+            mock_vector_store,
+            mock_lexical_search,
+            mock_embedding_provider,
+            mock_reranker,
+            mock_hyde_service,
+            mock_query_decomposer,
+        )
+
+        with pytest.raises(asyncio.CancelledError):
+            await use_case.execute(
+                HybridSearchCommand(question="질문입니다", is_cancelled=cancelling_cb)
+            )

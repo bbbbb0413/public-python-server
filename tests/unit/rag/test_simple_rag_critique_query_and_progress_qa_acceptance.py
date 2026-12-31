@@ -1,6 +1,6 @@
 import json
 from collections.abc import AsyncIterator
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import ANY, AsyncMock, MagicMock
 
 import pytest
 from redis.asyncio import Redis
@@ -277,6 +277,7 @@ async def test_ac2_ac3_consumer_cache_hit_follow_up_progress_order_and_rewritten
         "L1 캐시 답변입니다.",
         [chunk],
         "default",
+        is_cancelled=ANY,
     )
 
     all_events = [call.args[1] for call in redis_mock.xadd.await_args_list]
@@ -385,6 +386,7 @@ async def test_ac2_ac3_consumer_single_turn_l2_semantic_cache_hit_progress_order
         "L2 시맨틱 캐시 답변입니다.",
         [chunk],
         "default",
+        is_cancelled=ANY,
     )
 
     all_events = [call.args[1] for call in redis_mock.xadd.await_args_list]

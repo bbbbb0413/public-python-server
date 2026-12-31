@@ -10,6 +10,7 @@ from ai_service.knowledge.schemas import SimilaritySearchResult
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
 from ai_service.prompt.service import PromptService
+from ai_service.rag.application.cancellation import is_cancelled_requested
 from ai_service.rag.application.command.agentic_ask_command import (
     AgenticAskCommand,
     CancelCheckCallback,
@@ -91,9 +92,16 @@ class AgenticAskUseCase:
             and self._query_rewriter is not None
             and self._query_rewriter.is_follow_up(command.question, conversation_history)
         ):
-            search_question = await self._query_rewriter.rewrite(
-                command.question, conversation_history
-            )
+            if command.is_cancelled is not None:
+                search_question = await self._query_rewriter.rewrite(
+                    command.question,
+                    conversation_history,
+                    is_cancelled=command.is_cancelled,
+                )
+            else:
+                search_question = await self._query_rewriter.rewrite(
+                    command.question, conversation_history
+                )
 
         current_query = search_question
         tokens_used = 0
@@ -125,7 +133,12 @@ class AgenticAskUseCase:
 
             use_hyde = command.use_hyde if iteration == 1 else True
             hybrid_result = await self._hybrid_search.execute(
-                HybridSearchCommand(current_query, command.top_k, use_hyde)
+                HybridSearchCommand(
+                    current_query,
+                    command.top_k,
+                    use_hyde,
+                    is_cancelled=command.is_cancelled,
+                )
             )
             if await self._check_cancelled(command.is_cancelled):
                 return
@@ -288,9 +301,18 @@ class AgenticAskUseCase:
             )
 
             try:
-                critique = await self._critique_generator.generate(
-                    search_question, cumulative_answer, accumulated_chunk_list, tenant
-                )
+                if command.is_cancelled is not None:
+                    critique = await self._critique_generator.generate(
+                        search_question,
+                        cumulative_answer,
+                        accumulated_chunk_list,
+                        tenant,
+                        is_cancelled=command.is_cancelled,
+                    )
+                else:
+                    critique = await self._critique_generator.generate(
+                        search_question, cumulative_answer, accumulated_chunk_list, tenant
+                    )
             except Exception:
                 logger.warning(
                     "AgenticAskUseCase 비평 생성 실패 (안전 폴백 적용): iteration=%d",
@@ -361,16 +383,7 @@ class AgenticAskUseCase:
 
     @staticmethod
     async def _check_cancelled(callback: CancelCheckCallback | None) -> bool:
-        if callback is None:
-            return False
-        try:
-            res = callback()
-            if inspect.isawaitable(res):
-                return bool(await res)
-            return bool(res)
-        except Exception:
-            logger.warning("AgenticAskUseCase 취소 여부 확인 실패 (정상 진행)", exc_info=True)
-            return False
+        return await is_cancelled_requested(callback, context="AgenticAskUseCase")
 
     async def _emit_progress(
         self,
