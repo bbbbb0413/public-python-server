@@ -1,9 +1,32 @@
+import asyncio
+import inspect
+import logging
 from collections.abc import AsyncIterator, Callable
+from typing import Any
 
 from langchain_core.language_models.chat_models import BaseChatModel
 from langchain_core.messages import AIMessage, HumanMessage, SystemMessage
 
 from ai_service.llm_gateway.schemas import LlmMessage, LlmOptions
+
+logger = logging.getLogger(__name__)
+
+
+async def _safe_aclose(stream: Any) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        result = aclose()
+        if inspect.isawaitable(result):
+            await result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning(
+            "LangChainLlmProvider 하위 스트림 종료 실패 (무시하고 계속 진행)",
+            exc_info=True,
+        )
 
 
 def _to_langchain_messages(
@@ -40,6 +63,10 @@ class LangChainLlmProvider:
         self, messages: list[LlmMessage], options: LlmOptions | None = None
     ) -> AsyncIterator[str]:
         model = self._chat_model_factory(options)
-        async for chunk in model.astream(_to_langchain_messages(messages)):
-            if isinstance(chunk.content, str) and chunk.content:
-                yield chunk.content
+        raw_stream = model.astream(_to_langchain_messages(messages))
+        try:
+            async for chunk in raw_stream:
+                if isinstance(chunk.content, str) and chunk.content:
+                    yield chunk.content
+        finally:
+            await _safe_aclose(raw_stream)

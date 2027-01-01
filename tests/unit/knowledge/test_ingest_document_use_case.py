@@ -1932,5 +1932,183 @@ async def test_multi_chunk_cancelled_mid_contextual_prefix_stops_emitting_progre
     mock_dependencies["embedding_provider"].embed.assert_not_called()
 
 
+@pytest.mark.asyncio
+async def test_generate_contextual_prefix_pre_cancelled_skips_llm_calls(mock_dependencies):
+    gateway = MagicMock()
+    gateway.stream = MagicMock(side_effect=AssertionError("gateway must not be called"))
+    mock_dependencies["llm_provider"].stream = MagicMock(
+        side_effect=AssertionError("provider must not be called")
+    )
+
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_gateway=gateway,
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case._generate_contextual_prefix(
+            "pre_cancel.txt",
+            "전체 본문 내용",
+            "청크 본문",
+            0,
+            is_cancelled=lambda: True,
+        )
+
+    gateway.stream.assert_not_called()
+    mock_dependencies["llm_provider"].stream.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("backend", ["gateway", "provider"])
+@pytest.mark.parametrize("was_processed", [False, True])
+async def test_contextual_prefix_mid_stream_cancel_closes_stream_and_raises_without_fallback(
+    mock_dependencies,
+    caplog: pytest.LogCaptureFixture,
+    backend: str,
+    was_processed: bool,
+):
+    if was_processed:
+        existing_doc = Document(
+            id="doc-ctx-processed",
+            file_name="ctx.txt",
+            mime_type="text/plain",
+            chunk_count=4,
+            status="processed",
+            created_at=datetime.now(UTC),
+        )
+        mock_dependencies["doc_repo"].find_by_id = AsyncMock(return_value=existing_doc)
+
+    cancelled = False
+    yielded_tokens: list[str] = []
+    stream_closed = False
+
+    class _TrackedTokenStream:
+        def __init__(self) -> None:
+            self._tokens = ["첫번째 ", "두번째 ", "세번째"]
+            self._index = 0
+
+        def __aiter__(self):
+            return self
+
+        async def __anext__(self) -> str:
+            nonlocal cancelled
+            if self._index >= len(self._tokens):
+                raise StopAsyncIteration
+            token = self._tokens[self._index]
+            self._index += 1
+            yielded_tokens.append(token)
+            if self._index == 1:
+                cancelled = True
+            return token
+
+        async def aclose(self) -> None:
+            nonlocal stream_closed
+            stream_closed = True
+
+    llm_gateway = None
+    if backend == "gateway":
+        llm_gateway = MagicMock()
+        llm_gateway.stream = MagicMock(side_effect=lambda _cmd: _TrackedTokenStream())
+        mock_dependencies["llm_provider"].stream = MagicMock(
+            side_effect=AssertionError("provider must not be called")
+        )
+    else:
+        mock_dependencies["llm_provider"].stream = MagicMock(
+            side_effect=lambda _msgs: _TrackedTokenStream()
+        )
+
+    llm_cache = AsyncMock()
+    semantic_cache = AsyncMock()
+    use_case = IngestDocumentUseCase(
+        document_repo=mock_dependencies["doc_repo"],
+        vector_store=mock_dependencies["vector_store"],
+        embedding_provider=mock_dependencies["embedding_provider"],
+        llm_provider=mock_dependencies["llm_provider"],
+        rag_validator=mock_dependencies["rag_validator"],
+        contextual_embeddings_enabled=True,
+        llm_cache=llm_cache,
+        semantic_cache=semantic_cache,
+        llm_gateway=llm_gateway,
+    )
+
+    command = IngestDocumentCommand(
+        document_id="doc-ctx-processed" if was_processed else None,
+        file_name="ctx.txt",
+        mime_type="text/plain",
+        content=b"Single chunk content for mid-stream contextual prefix cancel.",
+    )
+
+    with caplog.at_level("WARNING"), pytest.raises(IngestCancelledError):
+        await use_case.execute(command, is_cancelled=lambda: cancelled)
+
+    assert yielded_tokens == ["첫번째 "]
+    assert stream_closed is True
+    assert not any("parent_anchor" in rec.getMessage() for rec in caplog.records)
+    mock_dependencies["embedding_provider"].embed.assert_not_called()
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+    llm_cache.invalidate_all.assert_not_called()
+    semantic_cache.invalidate_all.assert_not_called()
+
+    if was_processed:
+        mock_dependencies["doc_repo"].update.assert_not_called()
+    else:
+        mock_dependencies["doc_repo"].update.assert_awaited_once()
+        updated = mock_dependencies["doc_repo"].update.await_args.args[0]
+        assert updated.status == "failed"
+        assert updated.error_message == "문서 인제스트가 취소되었습니다."
+
+
+@pytest.mark.asyncio
+async def test_build_vector_docs_cancels_immediately_after_embed_without_assembling_vector_docs(
+    mock_dependencies,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    cancelled = False
+
+    async def embed_and_cancel(texts: list[str]) -> list[list[float]]:
+        nonlocal cancelled
+        cancelled = True
+        return [[0.1, 0.2, 0.3] for _ in texts]
+
+    mock_dependencies["embedding_provider"].embed = AsyncMock(side_effect=embed_and_cancel)
+    chunk_of_spy = MagicMock(side_effect=AssertionError("Chunk.of must not be called after cancel"))
+    monkeypatch.setattr(ingest_module.Chunk, "of", chunk_of_spy)
+
+    use_case = _make_use_case(mock_dependencies)
+    progress_events: list[tuple[str, int]] = []
+
+    async def on_progress(step: str, progress: int) -> None:
+        progress_events.append((step, progress))
+
+    command = IngestDocumentCommand(
+        file_name="after_embed_cancel.txt",
+        mime_type="text/plain",
+        content=_multi_parent_content(3),
+    )
+
+    with pytest.raises(IngestCancelledError):
+        await use_case.execute(
+            command,
+            on_progress=on_progress,
+            is_cancelled=lambda: cancelled,
+        )
+
+    assert mock_dependencies["embedding_provider"].embed.await_count == 1
+    chunk_of_spy.assert_not_called()
+    assert progress_events == [
+        ("extract", 20),
+        ("chunk", 45),
+        ("embed", 70),
+    ]
+    mock_dependencies["vector_store"].find_point_ids_by_document_id.assert_not_called()
+    mock_dependencies["vector_store"].upsert.assert_not_called()
+
+
+
 
 

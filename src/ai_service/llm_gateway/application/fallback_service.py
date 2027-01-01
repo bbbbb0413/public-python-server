@@ -1,3 +1,5 @@
+import asyncio
+import inspect
 import logging
 from collections import deque
 from collections.abc import AsyncIterator, Sequence
@@ -7,6 +9,24 @@ from typing import Any
 from ai_service.llm_gateway.schemas import LlmMessage, LlmOptions
 
 logger = logging.getLogger(__name__)
+
+
+async def _safe_aclose(stream: Any, model: str) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        result = aclose()
+        if inspect.isawaitable(result):
+            await result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning(
+            "FallbackService 하위 프로바이더 스트림 종료 실패 (무시하고 계속 진행): model=%s",
+            model,
+            exc_info=True,
+        )
 
 NON_BREAKER_STATUS_CODES: frozenset[int] = frozenset({400, 401, 403, 422})
 _MAX_ERROR_CHAIN_DEPTH = 5
@@ -108,9 +128,11 @@ class FallbackService:
             attempted.append(model)
             model_options = self._override_model(options, model)
             yielded = False
+            provider_stream: Any = None
 
             try:
-                async for token in self._llm.stream(messages, model_options):
+                provider_stream = self._llm.stream(messages, model_options)
+                async for token in provider_stream:
                     yielded = True
                     yield StreamChunk(model=model, token=token, attempted=tuple(attempted))
             except Exception as e:  # noqa: BLE001
@@ -124,6 +146,9 @@ class FallbackService:
             else:
                 await self._safe_record_success(model)
                 return
+            finally:
+                if provider_stream is not None:
+                    await _safe_aclose(provider_stream, model)
 
         raise AllFallbacksFailedError(attempted)
 

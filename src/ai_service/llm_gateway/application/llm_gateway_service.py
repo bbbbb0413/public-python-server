@@ -1,7 +1,10 @@
 import asyncio
+import inspect
+import logging
 import math
 import time
 from collections.abc import AsyncIterator
+from typing import Any
 
 from ai_service.llm_gateway.application.cost_tracking_service import (
     CostTrackingService,
@@ -15,7 +18,26 @@ from ai_service.llm_gateway.application.langsmith_tracing_service import (
 from ai_service.llm_gateway.application.llm_routing_service import LlmRoutingService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, TokenUsage
 
+logger = logging.getLogger(__name__)
+
 APPROX_CHARS_PER_TOKEN = 4
+
+
+async def _safe_aclose(stream: Any) -> None:
+    aclose = getattr(stream, "aclose", None)
+    if not callable(aclose):
+        return
+    try:
+        result = aclose()
+        if inspect.isawaitable(result):
+            await result
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        logger.warning(
+            "LlmGatewayService 하위 스트림 종료 실패 (무시하고 계속 진행)",
+            exc_info=True,
+        )
 
 
 class LlmGatewayService:
@@ -43,15 +65,19 @@ class LlmGatewayService:
         attempted_models: list[str] = []
         output_tokens: list[str] = []
 
-        async for chunk in self._fallback.stream_with_fallback(command.messages, chain):
-            used_model = chunk.model
-            models = chunk.attempted if chunk.attempted else (chunk.model,)
-            for model in models:
-                if model not in attempted_models:
-                    attempted_models.append(model)
-            if chunk.token is not None:
-                output_tokens.append(chunk.token)
-                yield chunk.token
+        fallback_stream = self._fallback.stream_with_fallback(command.messages, chain)
+        try:
+            async for chunk in fallback_stream:
+                used_model = chunk.model
+                models = chunk.attempted if chunk.attempted else (chunk.model,)
+                for model in models:
+                    if model not in attempted_models:
+                        attempted_models.append(model)
+                if chunk.token is not None:
+                    output_tokens.append(chunk.token)
+                    yield chunk.token
+        finally:
+            await _safe_aclose(fallback_stream)
 
         output_text = "".join(output_tokens)
         completion_tokens = (

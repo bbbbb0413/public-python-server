@@ -3,6 +3,7 @@ import json
 import logging
 import math
 from collections.abc import AsyncIterator, Sequence
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
@@ -25,6 +26,9 @@ from ai_service.llm_gateway.application.langsmith_tracing_service import (
 )
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.application.llm_routing_service import LlmRoutingService
+from ai_service.llm_gateway.infrastructure.providers.langchain_provider import (
+    LangChainLlmProvider,
+)
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage, LlmOptions
 from ai_service.rag.application.agentic_ask_use_case import AgenticAskUseCase
 from ai_service.rag.application.ask_use_case import AskUseCase
@@ -478,3 +482,155 @@ async def test_stream_with_disabled_langsmith_skips_client_and_cleans_up_tasks(
     assert answer == "정상"
     assert factory_called is False
     assert service._background_tasks == set()
+
+
+async def test_stream_aclose_propagates_through_fallback_and_provider_to_raw_astream() -> None:
+    raw_yielded: list[str] = []
+    raw_aclose_calls = 0
+
+    class _TrackedRawStream:
+        def __init__(self) -> None:
+            self._chunks = ["첫번째", "두번째", "세번째"]
+            self._index = 0
+
+        def __aiter__(self) -> "_TrackedRawStream":
+            return self
+
+        async def __anext__(self) -> SimpleNamespace:
+            if self._index >= len(self._chunks):
+                raise StopAsyncIteration
+            token = self._chunks[self._index]
+            self._index += 1
+            raw_yielded.append(token)
+            return SimpleNamespace(content=token)
+
+        async def aclose(self) -> None:
+            nonlocal raw_aclose_calls
+            raw_aclose_calls += 1
+
+    class _FakeChatModel:
+        def astream(self, _messages: object) -> _TrackedRawStream:
+            return _TrackedRawStream()
+
+    provider = LangChainLlmProvider(lambda _opts: _FakeChatModel())  # type: ignore[arg-type,return-value]
+    breaker = FakeCircuitBreaker()
+    fallback = FallbackService(provider, breaker)
+    cost_repo = FakeLlmCostLogRepository()
+    cost_tracking = CostTrackingService(cost_repo, {})
+    routing = LlmRoutingService(Settings(llm_provider="ollama", ollama_model="primary"))
+    service = LlmGatewayService(fallback, cost_tracking, routing)
+
+    command = GatewayCallCommand(
+        messages=[LlmMessage(role="user", content="hi")], feature="qa", tenant="default"
+    )
+    stream = service.stream(command)
+    first = await anext(stream)
+    await stream.aclose()  # type: ignore[attr-defined]
+
+    assert first == "첫번째"
+    assert raw_yielded == ["첫번째"]
+    assert raw_aclose_calls == 1
+    assert breaker.failures == []
+    assert breaker.successes == []
+    assert cost_repo.logs == []
+
+
+async def test_stream_handles_fallback_without_aclose_and_isolates_aclose_error(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _NoAcloseIterator:
+        def __init__(self) -> None:
+            self._items = [StreamChunk(model="primary", token="ok", attempted=("primary",))]
+            self._idx = 0
+
+        def __aiter__(self) -> "_NoAcloseIterator":
+            return self
+
+        async def __anext__(self) -> StreamChunk:
+            if self._idx >= len(self._items):
+                raise StopAsyncIteration
+            item = self._items[self._idx]
+            self._idx += 1
+            return item
+
+    class _NoAcloseFallback:
+        def stream_with_fallback(
+            self,
+            messages: list[LlmMessage],
+            chain: Sequence[str],
+            options: LlmOptions | None = None,
+        ) -> _NoAcloseIterator:
+            return _NoAcloseIterator()
+
+    cost_repo = FakeLlmCostLogRepository()
+    cost_tracking = CostTrackingService(cost_repo, {})
+    routing = LlmRoutingService(Settings(llm_provider="ollama", ollama_model="primary"))
+    service = LlmGatewayService(_NoAcloseFallback(), cost_tracking, routing)  # type: ignore[arg-type]
+
+    command = GatewayCallCommand(
+        messages=[LlmMessage(role="user", content="hi")], feature="qa", tenant="default"
+    )
+    assert await _collect_stream(service, command) == "ok"
+    assert len(cost_repo.logs) == 1
+
+    class _FailingAcloseIterator(_NoAcloseIterator):
+        async def aclose(self) -> None:
+            raise RuntimeError("socket already closed")
+
+    class _FailingAcloseFallback:
+        def stream_with_fallback(
+            self,
+            messages: list[LlmMessage],
+            chain: Sequence[str],
+            options: LlmOptions | None = None,
+        ) -> _FailingAcloseIterator:
+            return _FailingAcloseIterator()
+
+    cost_repo_err = FakeLlmCostLogRepository()
+    service_err = LlmGatewayService(
+        _FailingAcloseFallback(),  # type: ignore[arg-type]
+        CostTrackingService(cost_repo_err, {}),
+        routing,
+    )
+    with caplog.at_level(logging.WARNING):
+        assert await _collect_stream(service_err, command) == "ok"
+    assert len(cost_repo_err.logs) == 1
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+    cause = RuntimeError("mid-stream broken")
+
+    class _PartialErrorWithFailingAcloseIterator:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def __aiter__(self) -> "_PartialErrorWithFailingAcloseIterator":
+            return self
+
+        async def __anext__(self) -> StreamChunk:
+            if self._step == 0:
+                self._step = 1
+                return StreamChunk(model="primary", token="부분", attempted=("primary",))
+            raise PartialStreamFailedError("primary", ["primary"], cause=cause)
+
+        async def aclose(self) -> None:
+            raise RuntimeError("socket already closed")
+
+    class _PartialErrorFallback:
+        def stream_with_fallback(
+            self,
+            messages: list[LlmMessage],
+            chain: Sequence[str],
+            options: LlmOptions | None = None,
+        ) -> _PartialErrorWithFailingAcloseIterator:
+            return _PartialErrorWithFailingAcloseIterator()
+
+    service_partial = LlmGatewayService(
+        _PartialErrorFallback(),  # type: ignore[arg-type]
+        CostTrackingService(FakeLlmCostLogRepository(), {}),
+        routing,
+    )
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), pytest.raises(PartialStreamFailedError) as exc_info:
+        await _collect_stream(service_partial, command)
+    assert exc_info.value.cause is cause
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)

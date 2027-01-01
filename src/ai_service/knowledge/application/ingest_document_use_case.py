@@ -24,6 +24,7 @@ from ai_service.knowledge.schemas import (
 )
 from ai_service.llm_gateway.application.llm_gateway_service import LlmGatewayService
 from ai_service.llm_gateway.schemas import GatewayCallCommand, LlmMessage
+from ai_service.rag.application.cancellation import collect_stream_with_cancel
 from ai_service.rag.application.filter.rag_content_validator import RagContentValidator
 
 logger = logging.getLogger(__name__)
@@ -305,9 +306,18 @@ class IngestDocumentUseCase:
             for i, parent_text in enumerate(parent_texts):
                 if await self._check_cancelled(is_cancelled):
                     raise IngestCancelledError(_CANCELLED_MESSAGE)
-                prefix = await self._generate_contextual_prefix(
-                    file_name, raw_text, parent_text, parent_offsets[i]
-                )
+                if is_cancelled is not None:
+                    prefix = await self._generate_contextual_prefix(
+                        file_name,
+                        raw_text,
+                        parent_text,
+                        parent_offsets[i],
+                        is_cancelled=is_cancelled,
+                    )
+                else:
+                    prefix = await self._generate_contextual_prefix(
+                        file_name, raw_text, parent_text, parent_offsets[i]
+                    )
                 context_prefixes.append(prefix)
                 if on_progress and total_parents > 1:
                     next_progress = self._compute_loop_progress(
@@ -352,6 +362,8 @@ class IngestDocumentUseCase:
                 for ct in child_texts
             ]
             embeddings = await self._embedding_provider.embed(embedding_inputs)
+            if await self._check_cancelled(is_cancelled):
+                raise IngestCancelledError(_CANCELLED_MESSAGE)
 
             for ci, child_text in enumerate(child_texts):
                 chunk = Chunk.of(
@@ -394,8 +406,16 @@ class IngestDocumentUseCase:
         return vector_docs
 
     async def _generate_contextual_prefix(
-        self, doc_title: str, full_text: str, chunk_text: str, chunk_offset: int
+        self,
+        doc_title: str,
+        full_text: str,
+        chunk_text: str,
+        chunk_offset: int,
+        is_cancelled: CancelCheckCallback | None = None,
     ) -> str:
+        if await self._check_cancelled(is_cancelled):
+            raise IngestCancelledError(_CANCELLED_MESSAGE)
+
         if self._llm_gateway is None and self._llm_provider is None:
             logger.warning(
                 "Contextual Prefix 생성용 LLM 게이트웨이/프로바이더가 없어 "
@@ -434,10 +454,18 @@ class IngestDocumentUseCase:
                     feature=CONTEXTUAL_PREFIX_FEATURE,
                     tenant=DEFAULT_TENANT,
                 )
-                tokens = [token async for token in self._llm_gateway.stream(command)]
+                stream = self._llm_gateway.stream(command)
             else:
-                tokens = [token async for token in self._llm_provider.stream(messages)]
-        except asyncio.CancelledError:
+                stream = self._llm_provider.stream(messages)
+
+            raw_prefix, cancelled = await collect_stream_with_cancel(
+                stream,
+                is_cancelled=is_cancelled,
+                context="IngestDocumentUseCase",
+            )
+            if cancelled:
+                raise IngestCancelledError(_CANCELLED_MESSAGE)
+        except (asyncio.CancelledError, IngestCancelledError):
             raise
         except Exception:
             logger.warning(
@@ -449,7 +477,7 @@ class IngestDocumentUseCase:
             )
             return ""
 
-        prefix = "".join(tokens).strip()
+        prefix = raw_prefix.strip()
         if not prefix:
             logger.warning(
                 "Contextual Prefix 응답이 비어 있어 parent_anchor로 폴백합니다: "
