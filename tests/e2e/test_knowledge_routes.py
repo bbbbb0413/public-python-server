@@ -3,10 +3,14 @@ from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 from bson import ObjectId
+from fastapi import Request
 from httpx import ASGITransport, AsyncClient
 
 from ai_service.core.config import Settings, get_settings
-from ai_service.knowledge.application.ingest_document_use_case import IngestDocumentUseCase
+from ai_service.knowledge.application.ingest_document_use_case import (
+    IngestCancelledError,
+    IngestDocumentUseCase,
+)
 from ai_service.knowledge.dependencies import (
     get_document_repository,
     get_ingest_use_case,
@@ -15,9 +19,10 @@ from ai_service.knowledge.dependencies import (
     get_vector_store,
 )
 from ai_service.knowledge.repository import DocumentRepository, QdrantVectorAdapter
-from ai_service.knowledge.router import build_content_disposition
+from ai_service.knowledge.router import build_content_disposition, retry_document_ingest
 from ai_service.knowledge.schemas import Document, IngestDocumentCommand
 from ai_service.main import app
+from ai_service.rag.schemas import GuardrailVerdict
 
 
 @pytest.fixture(autouse=True)
@@ -70,13 +75,196 @@ async def test_retry_document_ingest_success() -> None:
 
     repo_mock.find_by_id.assert_awaited_once_with("doc-failed-1")
     repo_mock.get_original_file.assert_awaited_once_with("doc-failed-1")
-    use_case_mock.execute.assert_awaited_once_with(
+    use_case_mock.execute.assert_awaited_once()
+    execute_call = use_case_mock.execute.await_args
+    assert execute_call is not None
+    assert execute_call.args == (
         IngestDocumentCommand(
             document_id="doc-failed-1",
             file_name="sample.txt",
             mime_type="text/plain",
             content=b"sample content",
-        )
+        ),
+    )
+    assert callable(execute_call.kwargs.get("is_cancelled"))
+
+
+@pytest.mark.asyncio
+async def test_retry_document_ingest_returns_499_when_cancelled() -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    existing_doc = Document(
+        id="doc-cancel-1",
+        file_name="sample.txt",
+        mime_type="text/plain",
+        status="failed",
+        chunk_count=0,
+        created_at=datetime.now(UTC),
+    )
+    repo_mock.find_by_id = AsyncMock(return_value=existing_doc)
+    repo_mock.get_original_file = AsyncMock(
+        return_value=(b"sample content", "sample.txt", "text/plain")
+    )
+
+    use_case_mock = MagicMock(spec=IngestDocumentUseCase)
+    use_case_mock.execute = AsyncMock(side_effect=IngestCancelledError(""))
+
+    app.dependency_overrides[get_document_repository] = lambda: repo_mock
+    app.dependency_overrides[get_ingest_use_case] = lambda: use_case_mock
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/knowledge/documents/doc-cancel-1/retry")
+
+    assert response.status_code == 499
+    assert response.json()["detail"] == "문서 인제스트가 취소되었습니다."
+
+
+@pytest.mark.asyncio
+async def test_retry_document_ingest_disconnect_stops_real_use_case_and_preserves_processed_doc(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    existing_doc = Document(
+        id="doc-processed-1",
+        file_name="manual.txt",
+        mime_type="text/plain",
+        status="processed",
+        chunk_count=5,
+        created_at=datetime.now(UTC),
+    )
+    repo_mock = MagicMock(spec=DocumentRepository)
+    repo_mock.find_by_id = AsyncMock(return_value=existing_doc)
+    repo_mock.get_original_file = AsyncMock(
+        return_value=(b"processed document body", "manual.txt", "text/plain")
+    )
+    repo_mock.save_original_file = AsyncMock()
+    repo_mock.update = AsyncMock()
+
+    vector_store_mock = MagicMock(spec=QdrantVectorAdapter)
+    vector_store_mock.find_point_ids_by_document_id = AsyncMock(return_value=["pt-1"])
+    vector_store_mock.upsert = AsyncMock()
+    vector_store_mock.delete_points_by_ids = AsyncMock()
+
+    embedding_provider = MagicMock()
+    embedding_provider.embed = AsyncMock()
+
+    rag_validator = MagicMock()
+    rag_validator.inspect_input = MagicMock(return_value=GuardrailVerdict.allow())
+
+    use_case = IngestDocumentUseCase(
+        document_repo=repo_mock,
+        vector_store=vector_store_mock,
+        embedding_provider=embedding_provider,
+        llm_provider=None,
+        rag_validator=rag_validator,
+    )
+
+    disconnect_checks = 0
+
+    async def fake_is_disconnected(self: Request) -> bool:
+        nonlocal disconnect_checks
+        disconnect_checks += 1
+        return disconnect_checks >= 2
+
+    monkeypatch.setattr(Request, "is_disconnected", fake_is_disconnected)
+
+    app.dependency_overrides[get_document_repository] = lambda: repo_mock
+    app.dependency_overrides[get_ingest_use_case] = lambda: use_case
+
+    transport = ASGITransport(app=app)
+    async with AsyncClient(transport=transport, base_url="http://test") as client:
+        response = await client.post("/knowledge/documents/doc-processed-1/retry")
+
+    assert response.status_code == 499
+    assert response.json()["detail"] == "문서 인제스트가 취소되었습니다."
+    assert disconnect_checks == 2
+    embedding_provider.embed.assert_not_called()
+    vector_store_mock.upsert.assert_not_called()
+    vector_store_mock.delete_points_by_ids.assert_not_called()
+    repo_mock.update.assert_not_called()
+    assert existing_doc.status == "processed"
+    assert existing_doc.chunk_count == 5
+
+
+@pytest.mark.asyncio
+async def test_retry_document_ingest_latches_disconnect_callback() -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    existing_doc = Document(
+        id="doc-latch-1",
+        file_name="latch.txt",
+        mime_type="text/plain",
+        status="failed",
+        chunk_count=0,
+        created_at=datetime.now(UTC),
+    )
+    repo_mock.find_by_id = AsyncMock(return_value=existing_doc)
+    repo_mock.get_original_file = AsyncMock(
+        return_value=(b"latch content", "latch.txt", "text/plain")
+    )
+
+    disconnect_calls = 0
+
+    class _FakeRequest:
+        async def is_disconnected(self) -> bool:
+            nonlocal disconnect_calls
+            disconnect_calls += 1
+            return disconnect_calls >= 2
+
+    processed_doc = existing_doc.mark_processed(1)
+    observed: list[bool] = []
+
+    async def fake_execute(
+        command: IngestDocumentCommand, *, is_cancelled=None
+    ) -> Document:
+        assert callable(is_cancelled)
+        observed.append(await is_cancelled())
+        observed.append(await is_cancelled())
+        observed.append(await is_cancelled())
+        return processed_doc
+
+    use_case_mock = MagicMock(spec=IngestDocumentUseCase)
+    use_case_mock.execute = AsyncMock(side_effect=fake_execute)
+
+    result = await retry_document_ingest(
+        "doc-latch-1", repo_mock, use_case_mock, _FakeRequest()  # type: ignore[arg-type]
+    )
+
+    assert result.id == "doc-latch-1"
+    assert observed == [False, True, True]
+    assert disconnect_calls == 2
+
+
+@pytest.mark.asyncio
+async def test_retry_document_ingest_direct_three_arg_call_passes_none_is_cancelled() -> None:
+    repo_mock = MagicMock(spec=DocumentRepository)
+    existing_doc = Document(
+        id="doc-direct-1",
+        file_name="direct.txt",
+        mime_type="text/plain",
+        status="failed",
+        chunk_count=0,
+        created_at=datetime.now(UTC),
+    )
+    processed_doc = existing_doc.mark_processed(2)
+    repo_mock.find_by_id = AsyncMock(return_value=existing_doc)
+    repo_mock.get_original_file = AsyncMock(
+        return_value=(b"direct call body", "direct.txt", "text/plain")
+    )
+
+    use_case_mock = MagicMock(spec=IngestDocumentUseCase)
+    use_case_mock.execute = AsyncMock(return_value=processed_doc)
+
+    result = await retry_document_ingest("doc-direct-1", repo_mock, use_case_mock)
+
+    assert result.id == "doc-direct-1"
+    assert result.status == "processed"
+    use_case_mock.execute.assert_awaited_once_with(
+        IngestDocumentCommand(
+            document_id="doc-direct-1",
+            file_name="direct.txt",
+            mime_type="text/plain",
+            content=b"direct call body",
+        ),
+        is_cancelled=None,
     )
 
 

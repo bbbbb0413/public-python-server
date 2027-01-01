@@ -10,7 +10,10 @@ from ai_service.llm_gateway.application.fallback_service import (
     PartialStreamFailedError,
     StreamChunk,
 )
-from ai_service.llm_gateway.schemas import LlmMessage
+from ai_service.llm_gateway.infrastructure.providers.langchain_provider import (
+    LangChainLlmProvider,
+)
+from ai_service.llm_gateway.schemas import LlmMessage, LlmOptions
 from tests.unit.llm_gateway.fakes import FakeCircuitBreaker, FakeLlmProvider
 
 
@@ -449,3 +452,218 @@ async def test_cancelled_error_from_record_failure_is_propagated() -> None:
 
     with pytest.raises(asyncio.CancelledError):
         await _collect(service, ["model-a"])
+
+
+async def test_stream_with_fallback_early_aclose_closes_provider_without_breaker() -> None:
+    aclose_calls = 0
+    yielded: list[str] = []
+
+    class _TrackedStream:
+        def __init__(self) -> None:
+            self._tokens = ["t1", "t2", "t3"]
+            self._idx = 0
+
+        def __aiter__(self) -> "_TrackedStream":
+            return self
+
+        async def __anext__(self) -> str:
+            if self._idx >= len(self._tokens):
+                raise StopAsyncIteration
+            tok = self._tokens[self._idx]
+            self._idx += 1
+            yielded.append(tok)
+            return tok
+
+        async def aclose(self) -> None:
+            nonlocal aclose_calls
+            aclose_calls += 1
+
+    class _TrackedProvider:
+        def stream(
+            self, messages: list[LlmMessage], options: LlmOptions | None = None
+        ) -> _TrackedStream:
+            return _TrackedStream()
+
+    breaker = FakeCircuitBreaker()
+    service = FallbackService(_TrackedProvider(), breaker)
+    stream = service.stream_with_fallback([LlmMessage(role="user", content="hi")], ["model-a"])
+
+    first = await anext(stream)
+    await stream.aclose()  # type: ignore[attr-defined]
+
+    assert first.token == "t1"
+    assert yielded == ["t1"]
+    assert aclose_calls == 1
+    assert breaker.failures == []
+    assert breaker.successes == []
+
+
+async def test_stream_with_fallback_handles_missing_aclose_and_isolates_aclose_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class _NoAcloseStream:
+        def __init__(self) -> None:
+            self._tokens = ["a", "b"]
+            self._idx = 0
+
+        def __aiter__(self) -> "_NoAcloseStream":
+            return self
+
+        async def __anext__(self) -> str:
+            if self._idx >= len(self._tokens):
+                raise StopAsyncIteration
+            tok = self._tokens[self._idx]
+            self._idx += 1
+            return tok
+
+    class _NoAcloseProvider:
+        def stream(
+            self, messages: list[LlmMessage], options: LlmOptions | None = None
+        ) -> _NoAcloseStream:
+            return _NoAcloseStream()
+
+    breaker = FakeCircuitBreaker()
+    service = FallbackService(_NoAcloseProvider(), breaker)
+    assert await _collect(service, ["model-a"]) == [("model-a", "a"), ("model-a", "b")]
+    assert breaker.successes == ["model-a"]
+
+    class _FailingAcloseStream(_NoAcloseStream):
+        async def aclose(self) -> None:
+            raise RuntimeError("socket already closed")
+
+    class _FailingAcloseProvider:
+        def stream(
+            self, messages: list[LlmMessage], options: LlmOptions | None = None
+        ) -> _FailingAcloseStream:
+            return _FailingAcloseStream()
+
+    breaker_err = FakeCircuitBreaker()
+    service_err = FallbackService(_FailingAcloseProvider(), breaker_err)
+    with caplog.at_level(logging.WARNING):
+        assert await _collect(service_err, ["model-a"]) == [("model-a", "a"), ("model-a", "b")]
+    assert breaker_err.successes == ["model-a"]
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+    cause = RuntimeError("mid-stream disconnect")
+
+    class _PartialFailWithFailingAcloseStream:
+        def __init__(self) -> None:
+            self._step = 0
+
+        def __aiter__(self) -> "_PartialFailWithFailingAcloseStream":
+            return self
+
+        async def __anext__(self) -> str:
+            if self._step == 0:
+                self._step = 1
+                return "부분"
+            raise cause
+
+        async def aclose(self) -> None:
+            raise RuntimeError("socket already closed")
+
+    class _PartialFailProvider:
+        def stream(
+            self, messages: list[LlmMessage], options: LlmOptions | None = None
+        ) -> _PartialFailWithFailingAcloseStream:
+            return _PartialFailWithFailingAcloseStream()
+
+    breaker_partial = FakeCircuitBreaker()
+    service_partial = FallbackService(_PartialFailProvider(), breaker_partial)
+    caplog.clear()
+    with caplog.at_level(logging.WARNING), pytest.raises(PartialStreamFailedError) as exc_info:
+        await _collect(service_partial, ["model-a", "model-b"])
+    assert exc_info.value.cause is cause
+    assert breaker_partial.failures == ["model-a"]
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+    class _CancelledAcloseStream(_NoAcloseStream):
+        async def aclose(self) -> None:
+            raise asyncio.CancelledError()
+
+    class _CancelledAcloseProvider:
+        def stream(
+            self, messages: list[LlmMessage], options: LlmOptions | None = None
+        ) -> _CancelledAcloseStream:
+            return _CancelledAcloseStream()
+
+    service_cancel = FallbackService(_CancelledAcloseProvider(), FakeCircuitBreaker())
+    with pytest.raises(asyncio.CancelledError):
+        await _collect(service_cancel, ["model-a"])
+
+
+async def test_langchain_provider_stream_closes_raw_stream_and_isolates_aclose_errors(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    aclose_calls = 0
+
+    class _TrackedRawStream:
+        def __init__(self, *, aclose_error: BaseException | None = None) -> None:
+            self._items = [SimpleNamespace(content="하나"), SimpleNamespace(content="둘")]
+            self._idx = 0
+            self._aclose_error = aclose_error
+
+        def __aiter__(self) -> "_TrackedRawStream":
+            return self
+
+        async def __anext__(self) -> SimpleNamespace:
+            if self._idx >= len(self._items):
+                raise StopAsyncIteration
+            item = self._items[self._idx]
+            self._idx += 1
+            return item
+
+        async def aclose(self) -> None:
+            nonlocal aclose_calls
+            aclose_calls += 1
+            if self._aclose_error is not None:
+                raise self._aclose_error
+
+    class _NoAcloseRawStream:
+        def __init__(self) -> None:
+            self._done = False
+
+        def __aiter__(self) -> "_NoAcloseRawStream":
+            return self
+
+        async def __anext__(self) -> SimpleNamespace:
+            if self._done:
+                raise StopAsyncIteration
+            self._done = True
+            return SimpleNamespace(content="ok")
+
+    messages = [LlmMessage(role="user", content="hi")]
+
+    # 1) 조기 aclose 시 raw_stream.aclose() 호출
+    provider = LangChainLlmProvider(
+        lambda _opts: SimpleNamespace(astream=lambda _m: _TrackedRawStream())  # type: ignore[arg-type,return-value]
+    )
+    stream = provider.stream(messages)
+    assert await anext(stream) == "하나"
+    await stream.aclose()  # type: ignore[attr-defined]
+    assert aclose_calls == 1
+
+    # 2) aclose 메서드 없는 이터레이터 하위 호환
+    provider_no_close = LangChainLlmProvider(
+        lambda _opts: SimpleNamespace(astream=lambda _m: _NoAcloseRawStream())  # type: ignore[arg-type,return-value]
+    )
+    assert [t async for t in provider_no_close.stream(messages)] == ["ok"]
+
+    # 3) aclose() 일반 예외 격리 + 경고 로그
+    provider_err = LangChainLlmProvider(
+        lambda _opts: SimpleNamespace(
+            astream=lambda _m: _TrackedRawStream(aclose_error=RuntimeError("socket already closed"))
+        )  # type: ignore[arg-type,return-value]
+    )
+    with caplog.at_level(logging.WARNING):
+        assert [t async for t in provider_err.stream(messages)] == ["하나", "둘"]
+    assert any(rec.levelno == logging.WARNING for rec in caplog.records)
+
+    # 4) aclose() CancelledError 전파
+    provider_cancel = LangChainLlmProvider(
+        lambda _opts: SimpleNamespace(
+            astream=lambda _m: _TrackedRawStream(aclose_error=asyncio.CancelledError())
+        )  # type: ignore[arg-type,return-value]
+    )
+    with pytest.raises(asyncio.CancelledError):
+        _ = [t async for t in provider_cancel.stream(messages)]

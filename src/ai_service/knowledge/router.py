@@ -1,10 +1,15 @@
 import logging
 import re
+from typing import cast
 from urllib.parse import quote
 
-from fastapi import APIRouter, Depends, HTTPException, Response
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 
 from ai_service.core.security import require_admin_api_key
+from ai_service.knowledge.application.ingest_document_use_case import (
+    CancelCheckCallback,
+    IngestCancelledError,
+)
 from ai_service.knowledge.dependencies import (
     DocumentRepositoryDep,
     IngestUseCaseDep,
@@ -23,6 +28,7 @@ _SAFE_ASCII_EXT_RE = re.compile(r"^[A-Za-z0-9]{1,10}$")
 _UNSAFE_ASCII_STEM_RE = re.compile(r"[^A-Za-z0-9._ -]+")
 _MULTI_SPACE_RE = re.compile(r" +")
 _MULTI_UNDERSCORE_RE = re.compile(r"_+")
+_NO_REQUEST: Request = cast(Request, None)
 
 
 def _sanitize_file_name(raw: str) -> str:
@@ -106,6 +112,7 @@ async def retry_document_ingest(
     document_id: str,
     repo: DocumentRepositoryDep,
     ingest_use_case: IngestUseCaseDep,
+    request: Request = _NO_REQUEST,
 ) -> DocumentOut:
     document = await repo.find_by_id(document_id)
     if document is None:
@@ -122,7 +129,29 @@ async def retry_document_ingest(
         mime_type=mime_type,
         content=content,
     )
-    processed = await ingest_use_case.execute(command)
+
+    is_cancelled: CancelCheckCallback | None = None
+    if request is not None:
+        disconnected = False
+
+        async def _is_disconnected() -> bool:
+            nonlocal disconnected
+            if disconnected:
+                return True
+            if await request.is_disconnected():
+                disconnected = True
+                return True
+            return False
+
+        is_cancelled = _is_disconnected
+
+    try:
+        processed = await ingest_use_case.execute(command, is_cancelled=is_cancelled)
+    except IngestCancelledError as exc:
+        raise HTTPException(
+            status_code=499,
+            detail=str(exc) or "문서 인제스트가 취소되었습니다.",
+        ) from exc
     return DocumentOut.from_domain(processed)
 
 
